@@ -8,6 +8,7 @@ export type ListboxNavigationResult = {
 type ListboxNavigationInput = {
   key: string;
   currentIndex: number;
+  selectedIndex?: number;
   optionCount: number;
   open: boolean;
   disabled?: boolean;
@@ -20,6 +21,7 @@ function validIndex(currentIndex: number, optionCount: number): number {
 export function listboxNavigation({
   key,
   currentIndex,
+  selectedIndex = currentIndex,
   optionCount,
   open,
   disabled = false,
@@ -30,7 +32,7 @@ export function listboxNavigation({
   if (!open) {
     if (key === "ArrowDown" || key === "Home") return { action: "open", index: 0 };
     if (key === "ArrowUp" || key === "End") return { action: "open", index: optionCount - 1 };
-    if (key === "Enter" || key === " " || key === "Spacebar") return { action: "open", index };
+    if (key === "Enter" || key === " " || key === "Spacebar") return { action: "open", index: validIndex(selectedIndex, optionCount) };
     return { action: "none", index };
   }
 
