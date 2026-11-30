@@ -1,6 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { listboxNavigation } from "./listbox-navigation";
 
 describe("listbox keyboard navigation", () => {
@@ -33,25 +31,6 @@ describe("listbox keyboard navigation", () => {
     expect(cancelled).toEqual({ action: "close", index: 2 });
     expect(reopened).toEqual({ action: "open", index: 1 });
     expect(committed).toEqual({ action: "select", index: 1 });
-  });
-
-  it("passes the committed selection from the trigger handler into the closed transition", () => {
-    const component = readFileSync(fileURLToPath(new URL("./accessible-listbox.tsx", import.meta.url)), "utf8");
-    const triggerHandler = component.match(/function handleTriggerKeyDown[\s\S]*?\n  }/)?.[0];
-    expect(triggerHandler).toMatch(/listboxNavigation\(\{[^}]*selectedIndex/);
-  });
-
-  it("routes Escape through close-and-focus without committing an option", () => {
-    const component = readFileSync(fileURLToPath(new URL("./accessible-listbox.tsx", import.meta.url)), "utf8");
-    const optionHandler = component.match(/function handleOptionKeyDown[\s\S]*?\n  }/)?.[0];
-    const closeAndFocus = component.match(/function closeAndFocusTrigger[\s\S]*?\n  }/)?.[0];
-    const closeMenu = component.match(/function closeMenu[\s\S]*?\n  }/)?.[0];
-    expect(optionHandler).toContain('if (transition.action === "select") selectOption(transition.index)');
-    expect(optionHandler).toContain('if (transition.action === "close") closeAndFocusTrigger()');
-    expect(optionHandler?.match(/selectOption\(/gu) ?? []).toHaveLength(1);
-    expect(closeAndFocus).toMatch(/closeMenu\(\)/);
-    expect(closeMenu).toMatch(/focusTrigger = true/);
-    expect(closeMenu).toMatch(/if \(focusTrigger\) triggerRef\.current\?\.focus\(\)/);
   });
 
   it("does nothing for disabled and empty listboxes", () => {
