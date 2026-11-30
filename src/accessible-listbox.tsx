@@ -196,7 +196,7 @@ export function AccessibleListbox({
   }
 
   function handleTriggerKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>) {
-    const transition = listboxNavigation({ key: event.key, currentIndex: activeIndex, optionCount: options.length, open: false, disabled: isDisabled });
+    const transition = listboxNavigation({ key: event.key, currentIndex: activeIndex, selectedIndex, optionCount: options.length, open: false, disabled: isDisabled });
     if (transition.action === "none") return;
     event.preventDefault();
     setActiveIndex(transition.index);
