@@ -1,6 +1,6 @@
 import type { ArenaSummaryRecord } from "./bridge";
 
-export type RatingOutcome = { matchId: string; winnerId: string | null; competitorAId: string; competitorBId: string; category?: string | null; categoryName?: string | null; clusterId?: string | null; valid?: boolean };
+export type RatingOutcome = { matchId: string; winnerId: string | null; competitorAId: string; competitorBId: string; category?: string | null; categoryName?: string | null; clusterId?: string | null; eligible?: boolean; valid?: boolean };
 export type RatingRuleVersion = "elo-v1" | "bradley-terry-v1";
 export type RatingUncertaintyMethod = "sample_count_heuristic" | "laplace_standard_error" | "cluster_robust_standard_error_v1" | "prior_only_standard_deviation_insufficient_clusters_v1" | "component_specific_v1";
 export type ModelRating = { competitorId: string; category: string | null; categoryName?: string | null; rating: number; sampleCount: number; /** Distinct source IDs when complete; this count does not assert statistical independence. */ sourceClusterCount?: number; uncertainty: number; uncertaintyMethod?: Exclude<RatingUncertaintyMethod, "component_specific_v1">; comparisonGroupId?: string | null; wins: number; losses: number; ties: number };
@@ -31,7 +31,13 @@ function compareRatingOutcomes(left: RatingOutcome, right: RatingOutcome): numbe
     || compareOptionalText(left.winnerId, right.winnerId)
     || compareOptionalText(left.category, right.category)
     || compareOptionalText(left.categoryName, right.categoryName)
-    || compareOptionalText(left.clusterId, right.clusterId);
+    || compareOptionalText(left.clusterId, right.clusterId)
+    || compareOptionalText(left.eligible === undefined ? null : String(left.eligible), right.eligible === undefined ? null : String(right.eligible))
+    || compareOptionalText(left.valid === undefined ? null : String(left.valid), right.valid === undefined ? null : String(right.valid));
+}
+
+export function isEligibleRatingOutcome(outcome: RatingOutcome): boolean {
+  return outcome.eligible !== false && outcome.valid !== false;
 }
 
 const RATING_UNCERTAINTY_METHODS: readonly RatingUncertaintyMethod[] = [
@@ -95,7 +101,7 @@ export function computeEloRatings(outcomes: readonly RatingOutcome[], options: {
   const categories = new Map<string, string | null>();
   const categoryNames = new Map<string, string | null>();
   const categoryOverride = Object.prototype.hasOwnProperty.call(options, "category");
-  const ordered = [...outcomes].filter((o) => o.valid !== false
+  const ordered = [...outcomes].filter((o) => isEligibleRatingOutcome(o)
     && typeof o.matchId === "string" && o.matchId.trim()
     && typeof o.competitorAId === "string" && o.competitorAId.trim()
     && typeof o.competitorBId === "string" && o.competitorBId.trim()
@@ -336,7 +342,7 @@ function fitBradleyTerryComponent(competitorIds: string[], outcomes: RatingOutco
 export function computeBradleyTerryRatings(outcomes: readonly RatingOutcome[], options: BradleyTerryOptions = {}): RatingSet {
   const initialRating = options.initialRating ?? 1_000;
   const categoryOverride = Object.prototype.hasOwnProperty.call(options, "category");
-  const ordered = [...outcomes].filter((outcome) => outcome.valid !== false
+  const ordered = [...outcomes].filter((outcome) => isEligibleRatingOutcome(outcome)
     && typeof outcome.matchId === "string" && outcome.matchId.trim()
     && typeof outcome.competitorAId === "string" && outcome.competitorAId.trim()
     && typeof outcome.competitorBId === "string" && outcome.competitorBId.trim()
@@ -436,7 +442,7 @@ export function computeGlobalAndCategoryRatings(outcomes: readonly RatingOutcome
   const compute = ruleVersion === "bradley-terry-v1" ? computeBradleyTerryRatings : computeEloRatings;
   const global = compute(outcomes, { category: null, createdAt });
   const categoryIds = [...new Set(outcomes
-    .filter((outcome) => outcome.valid !== false && outcome.category)
+    .filter((outcome) => isEligibleRatingOutcome(outcome) && outcome.category)
     .map((outcome) => outcome.category as string))]
     .sort(compareText);
   const categorySets = categoryIds.map((category) => compute(

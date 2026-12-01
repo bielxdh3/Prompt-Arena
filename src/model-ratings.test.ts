@@ -235,6 +235,16 @@ describe("model ratings", () => {
     ]).ratings).toEqual([]);
   });
 
+  it("excludes outcomes explicitly marked ineligible from every rating view", () => {
+    const eligible = [{ matchId: "keep", competitorAId: "a", competitorBId: "b", winnerId: "a", category: "math" }] as const;
+    const ineligible = [{ matchId: "skip", competitorAId: "a", competitorBId: "b", winnerId: "b", category: "math", eligible: false }] as const;
+    const options = { createdAt: "2026-09-12T00:00:00Z" };
+
+    expect(computeEloRatings([...eligible, ...ineligible], options)).toEqual(computeEloRatings(eligible, options));
+    expect(computeBradleyTerryRatings([...eligible, ...ineligible], options)).toEqual(computeBradleyTerryRatings(eligible, options));
+    expect(computeGlobalAndCategoryRatings([...eligible, ...ineligible], options.createdAt)).toEqual(computeGlobalAndCategoryRatings(eligible, options.createdAt));
+  });
+
   it("uses validated task categories instead of internal task IDs and excludes impossible counts", () => {
     const summary: ArenaSummaryRecord = {
       arenaId: "arena-1",
