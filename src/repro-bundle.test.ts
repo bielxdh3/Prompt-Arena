@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalJson } from "./roadmap-records";
+import { canonicalJson, recordArrayLimitAtPath, sanitizeRecord } from "./roadmap-records";
 import {
   canReproRunWithLocalIdentity,
   compareReproLocalIdentity,
@@ -134,6 +134,64 @@ describe("repro bundle", () => {
     expect(serialized).not.toContain("must-not-export");
     expect(imported.payload.responseOutput).toEqual(responseOutput);
     expect(imported.integrityVerified).toBe(true);
+  });
+
+  it.each([4_096, 4_097, 8_192])("preserves %i retained host samples and their count through bundle export and reload", async (sampleCount) => {
+    const rawSamples = Array.from({ length: sampleCount }, (_, index) => [index, "1000", "900", 2048 + index] as [number, string, string, number]);
+    const payload = {
+      ...await sourcePayload(),
+      sourceRun: { runId: "run-alpha" },
+      attempt: {
+        attemptId: "attempt-alpha",
+        hostHardwareTelemetry: {
+          scope: "host",
+          platform: "windows",
+          windowDurationMs: sampleCount * 1_000,
+          targetSamplingIntervalMs: 1_000,
+          rawSamples,
+          samplesTruncated: false,
+          cpuUtilizationPercent: { value: 50, status: "available", source: "host.windows.kernel32.GetSystemTimes", samplingMethod: "os_counter", method: "counter_delta_weighted_host_busy_percent", samplingIntervalMs: 1_000, sampleCount, intervalCount: sampleCount - 1 },
+          ramAverageBytes: { value: 3_000, status: "available", source: "host.windows.kernel32.GlobalMemoryStatusEx", samplingMethod: "os_sample", method: "sampled_host_physical_used_mean", samplingIntervalMs: 1_000, sampleCount, intervalCount: sampleCount - 1 },
+          ramPeakBytes: { value: 4_000, status: "available", source: "host.windows.kernel32.GlobalMemoryStatusEx", samplingMethod: "os_sample", method: "sampled_host_physical_used_peak", samplingIntervalMs: 1_000, sampleCount, intervalCount: sampleCount - 1 },
+        },
+      },
+    };
+
+    const serialized = await exportReproBundle(payload);
+    const reloaded = await importReproBundle(serialized);
+    const attempt = reloaded.payload.attempt as { hostHardwareTelemetry: Record<string, unknown> };
+    const telemetry = attempt.hostHardwareTelemetry;
+    const cpu = telemetry.cpuUtilizationPercent as { sampleCount: number };
+
+    expect(telemetry.rawSamples).toHaveLength(sampleCount);
+    expect((telemetry.rawSamples as unknown[])[sampleCount - 1]).toEqual([sampleCount - 1, "1000", "900", 2_047 + sampleCount]);
+    expect(cpu.sampleCount).toBe(sampleCount);
+    expect(telemetry.samplesTruncated).toBe(false);
+    expect(reloaded.integrityVerified).toBe(true);
+  });
+
+  it("keeps generic array limits inside a host telemetry sample", () => {
+    const nestedValues = Array.from({ length: 4_097 }, (_, index) => index);
+    const sanitized = sanitizeRecord({
+      attempt: {
+        hostHardwareTelemetry: {
+          rawSamples: [[0, "1000", "900", nestedValues]],
+        },
+      },
+    });
+    const telemetry = (sanitized.attempt as { hostHardwareTelemetry: { rawSamples: unknown[][] } }).hostHardwareTelemetry;
+
+    expect(telemetry.rawSamples).toHaveLength(1);
+    expect(telemetry.rawSamples[0]).toHaveLength(4);
+    expect(telemetry.rawSamples[0][3]).toHaveLength(4_096);
+  });
+
+  it("selects the larger array cap only for the outer host telemetry samples node", () => {
+    const samplesPath = ["payload", "attempt", "hostHardwareTelemetry", "rawSamples"];
+
+    expect(recordArrayLimitAtPath(samplesPath)).toBe(8_192);
+    expect(recordArrayLimitAtPath([...samplesPath, "[]"])).toBe(4_096);
+    expect(recordArrayLimitAtPath([...samplesPath, "[]", "values"])).toBe(4_096);
   });
 
   it("rejects an oversized, mismatched, or tampered response output snapshot", async () => {

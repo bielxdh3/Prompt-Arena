@@ -1,4 +1,4 @@
-import { canonicalJson, sanitizeRecord } from "./roadmap-records";
+import { canonicalJson, recordArrayLimitAtPath, sanitizeRecord } from "./roadmap-records";
 
 export const MAX_REPRO_BUNDLE_BYTES = 8 * 1_048_576;
 export const MAX_REPRO_BENCHMARK_DOCUMENT_BYTES = 1_048_576;
@@ -446,15 +446,15 @@ function safeDifferenceValue(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f]/gu, " ").slice(0, 160);
 }
 
-function assertBoundedJson(value: unknown, depth = 0, counter = { count: 0 }): void {
+function assertBoundedJson(value: unknown, depth = 0, counter = { count: 0 }, path: readonly string[] = []): void {
   counter.count += 1;
   if (depth > 16 || counter.count > 100_000) throw new ReproBundleImportError("invalid_shape", "Repro bundle nesting or item count exceeds the local limit.");
   if (Array.isArray(value)) {
-    if (value.length > 4_096) throw new ReproBundleImportError("invalid_shape", "Repro bundle array exceeds the local item limit.");
-    for (const child of value) assertBoundedJson(child, depth + 1, counter);
+    if (value.length > recordArrayLimitAtPath(path)) throw new ReproBundleImportError("invalid_shape", "Repro bundle array exceeds the local item limit.");
+    for (const child of value) assertBoundedJson(child, depth + 1, counter, [...path, "[]"]);
   } else if (isRecord(value)) {
     if (Object.keys(value).length > 4_096) throw new ReproBundleImportError("invalid_shape", "Repro bundle object exceeds the local item limit.");
-    for (const child of Object.values(value)) assertBoundedJson(child, depth + 1, counter);
+    for (const [key, child] of Object.entries(value)) assertBoundedJson(child, depth + 1, counter, [...path, key]);
   }
 }
 
