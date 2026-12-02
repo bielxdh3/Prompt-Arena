@@ -103,28 +103,229 @@ export type ReproBundleSafeExportDisclosure = {
   missingReproductionInputs: string[];
 };
 
-const PRIVATE_CONTENT_KEYS = new Set([
-  "answer", "answertext", "benchmarkdocument", "content", "contenttext", "document", "documentjson",
-  "documentjsonbase64chunks", "expected", "expectedanswer", "expectedtext", "output", "outputtext",
-  "prompt", "prompttemplate", "prompttext", "prompts", "rawsamples", "referenceanswer", "reproductionsnapshot",
-  "response", "responseoutput", "responsetext", "systemprompt", "text",
+const SAFE_OMITTED_FIELD_VALUES = new Set([
+  "attempt.hostHardwareTelemetry.rawSamples",
+  "invalid_fields",
+  "profileRevision.systemPrompt",
+  "reproductionSnapshot",
+  "responseOutput",
+  "unknown_fields",
+  "unsupported_payload_kind",
 ]);
-const REPRODUCTION_INPUT_KEYS = new Set([
-  "answer", "answertext", "benchmarkdocument", "content", "contenttext", "document", "documentjson",
-  "documentjsonbase64chunks", "expected", "expectedanswer", "expectedtext", "prompt", "prompttemplate",
-  "prompttext", "prompts", "reproductionsnapshot", "systemprompt",
-]);
-const PRIVATE_CONTENT_NAME_PARTS = ["prompt", "response", "answer", "completion", "transcript", "message", "document", "instruction", "raw", "base64", "encoded", "chunk", "text", "description", "comment", "note", "body", "input"];
-const SAFE_AGGREGATE_FIELDS = new Set(["responsesummary", "responsetextbytecount", "prompttokens", "prompttokencount", "promptevaluationdurationms", "inputtokens", "inputtokencount"]);
+const SAFE_MISSING_INPUT_VALUES = new Set(["other_missing_input", "profileRevision.systemPrompt", "reproductionSnapshot", "unsupported_payload"]);
+const MAX_SAFE_DISCLOSURE_ENTRIES = 4_096;
+const DROP_SAFE_FIELD = Symbol("drop-safe-field");
 
-function normalizedFieldName(value: string): string {
-  return value.replace(/[^a-z0-9]/giu, "").toLowerCase();
+type SafeProjectionContext = { omittedFields: Set<string> };
+interface SafeProjectionSchema {
+  [field: string]: SafeProjectionRule;
+}
+type SafeProjectionRule = SafeProjectionSchema | SafeProjectionValueRule | { omit: string | null };
+type SafeProjectionValueRule = (value: unknown, context: SafeProjectionContext) => unknown | typeof DROP_SAFE_FIELD;
+
+function safeEnum<const T extends readonly (string | null)[]>(values: T): SafeProjectionValueRule {
+  const allowed = new Set<string | null>(values);
+  return (value) => typeof value === "string" && allowed.has(value) || value === null && allowed.has(null)
+    ? value
+    : DROP_SAFE_FIELD;
 }
 
-function isPrivateContentKey(key: string): boolean {
-  const normalized = normalizedFieldName(key);
-  if (SAFE_AGGREGATE_FIELDS.has(normalized) || normalized.endsWith("hash")) return false;
-  return PRIVATE_CONTENT_KEYS.has(normalized) || PRIVATE_CONTENT_NAME_PARTS.some((part) => normalized.includes(part));
+function safeLiteral<const T extends string | number | boolean | null>(expected: T): SafeProjectionValueRule {
+  return (value) => Object.is(value, expected) ? value : DROP_SAFE_FIELD;
+}
+
+const nonnegativeNumber: SafeProjectionValueRule = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : DROP_SAFE_FIELD;
+const nonnegativeInteger: SafeProjectionValueRule = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : DROP_SAFE_FIELD;
+const nullableNumber: SafeProjectionValueRule = (value) => value === null ? null : typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : DROP_SAFE_FIELD;
+const nullableInteger: SafeProjectionValueRule = (value) => value === null ? null : typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : DROP_SAFE_FIELD;
+const booleanValue: SafeProjectionValueRule = (value) => typeof value === "boolean" ? value : DROP_SAFE_FIELD;
+const nullableBoolean: SafeProjectionValueRule = (value) => value === null ? null : typeof value === "boolean" ? value : DROP_SAFE_FIELD;
+const portableIdentifier: SafeProjectionValueRule = (value) => portableId(value, true) ? value : DROP_SAFE_FIELD;
+const safeLabel: SafeProjectionValueRule = (value) => typeof value === "string" && value.length > 0 && value.length <= 256
+  && !/[\u0000-\u001f\u007f]/u.test(value) ? value : DROP_SAFE_FIELD;
+const nullableLabel: SafeProjectionValueRule = (value) => value === null ? null : typeof value === "string" && value.length > 0 && value.length <= 256
+  && !/[\u0000-\u001f\u007f]/u.test(value) ? value : DROP_SAFE_FIELD;
+const sha256Digest: SafeProjectionValueRule = (value) => isSha256(value) ? value.toLowerCase() : DROP_SAFE_FIELD;
+const nullableSha256Digest: SafeProjectionValueRule = (value) => value === null ? null : typeof value === "string" && /^[a-f0-9]{64}$/iu.test(value) ? value.toLowerCase() : DROP_SAFE_FIELD;
+const nullableModelDigest: SafeProjectionValueRule = (value) => value === null ? null : modelDigest(value) ? value.toLowerCase() : DROP_SAFE_FIELD;
+const timestamp: SafeProjectionValueRule = (value) => typeof value === "string"
+  && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(value)
+  && Number.isFinite(Date.parse(value)) ? value : DROP_SAFE_FIELD;
+const nullableObject = (schema: SafeProjectionSchema): SafeProjectionValueRule => (value, context) => value === null
+  ? null
+  : projectSafeRecord(value, schema, context);
+
+function omitted(path: string | null): { omit: string | null } {
+  return { omit: path };
+}
+
+function safeMetricSchema(): SafeProjectionSchema {
+  return {
+    value: nullableNumber,
+    samplingIntervalMs: nullableNumber,
+    sampleCount: nullableInteger,
+    intervalCount: nullableInteger,
+    samplesTruncated: nullableBoolean,
+    state: safeEnum(["observed", "estimated", "unavailable"]),
+    confidence: safeEnum(["high", "medium", "low", "unavailable"]),
+    temperature: safeEnum(["cold", "warm", "unknown"]),
+  };
+}
+
+const SAFE_HOST_METRIC_SCHEMA: SafeProjectionSchema = {
+  value: nullableNumber,
+  status: safeEnum(["available", "unavailable"]),
+  samplingIntervalMs: nullableNumber,
+  sampleCount: nonnegativeInteger,
+  intervalCount: nonnegativeInteger,
+};
+
+const SAFE_HARDWARE_METRIC_SCHEMA: SafeProjectionSchema = {
+  value: nullableNumber,
+  status: safeEnum(["available", "unavailable"]),
+  confidence: safeEnum(["high", "medium", "low", "unavailable"]),
+};
+
+const SAFE_PERFORMANCE_METRICS_SCHEMA = Object.fromEntries([
+  "ttftMs", "promptTokens", "completionTokens", "totalTokens", "promptTokensPerSecond", "generationTokensPerSecond",
+  "wallClockMs", "loadTimeMs", "generationTimeMs", "thinkingTimeMs", "vramAverageBytes", "vramPeakBytes",
+  "ramAverageBytes", "ramPeakBytes", "cpuUtilizationPercent", "gpuUtilizationPercent", "energyWh",
+].map((key) => [key, safeMetricSchema()])) as SafeProjectionSchema;
+
+const SAFE_SINGLE_MODEL_BENCHMARK_FIELDS: SafeProjectionSchema = {
+  schemaVersion: (value: unknown) => value === 1 || value === 2 ? value : DROP_SAFE_FIELD,
+  kind: safeEnum(["single_model_benchmark"]),
+  runId: portableIdentifier,
+  benchmarkVersionId: portableIdentifier,
+  benchmarkContentHash: sha256Digest,
+  taskId: portableIdentifier,
+  caseId: portableIdentifier,
+  profileRevision: {
+    profileId: portableIdentifier,
+    profileRevisionId: portableIdentifier,
+    revision: nonnegativeInteger,
+    model: safeLabel,
+    runtime: safeLabel,
+    backend: safeLabel,
+    modelId: portableIdentifier,
+    sourceId: portableIdentifier,
+    modelDigest: nullableModelDigest,
+    modelContentHash: nullableSha256Digest,
+    quantizationLevel: nullableLabel,
+    runtimeVersion: nullableLabel,
+    systemPrompt: omitted("profileRevision.systemPrompt"),
+  },
+  sourceRun: {
+    runId: portableIdentifier,
+    benchmarkVersionId: portableIdentifier,
+    taskId: portableIdentifier,
+    status: safeEnum(["queued", "running", "completed", "failed", "cancelled", "unavailable"]),
+    startedAt: timestamp,
+  },
+  attempt: {
+    attemptId: portableIdentifier,
+    runId: portableIdentifier,
+    taskId: portableIdentifier,
+    profileRevisionId: portableIdentifier,
+    caseId: portableIdentifier,
+    status: safeEnum(["queued", "running", "completed", "failed", "cancelled", "unavailable"]),
+    responseSummary: {
+      responseTextByteCount: nonnegativeInteger,
+      toolCallCount: nonnegativeInteger,
+      usage: nullableObject({
+        promptTokens: nullableInteger,
+        completionTokens: nullableInteger,
+        totalTokens: nullableInteger,
+      }),
+      timing: nullableObject({
+        totalDurationNs: nullableNumber,
+        loadDurationNs: nullableNumber,
+        promptEvalDurationNs: nullableNumber,
+        evalDurationNs: nullableNumber,
+        ttftDurationNs: nullableNumber,
+      }),
+    },
+    hostHardwareTelemetry: {
+      scope: safeEnum(["host"]),
+      platform: safeEnum(["windows", "linux", "other"]),
+      windowDurationMs: nonnegativeNumber,
+      targetSamplingIntervalMs: nonnegativeNumber,
+      rawSamples: omitted("attempt.hostHardwareTelemetry.rawSamples"),
+      samplesTruncated: booleanValue,
+      cpuUtilizationPercent: SAFE_HOST_METRIC_SCHEMA,
+      ramAverageBytes: SAFE_HOST_METRIC_SCHEMA,
+      ramPeakBytes: SAFE_HOST_METRIC_SCHEMA,
+    },
+  },
+  status: safeEnum(["queued", "running", "completed", "failed", "cancelled", "unavailable"]),
+  performance: {
+    schemaVersion: safeLiteral(1),
+    temperature: safeEnum(["cold", "warm", "unknown"]),
+    metrics: SAFE_PERFORMANCE_METRICS_SCHEMA,
+  },
+  hardware: nullableObject({
+    platform: safeEnum(["windows", "linux", "other"]),
+    logicalCpuCount: SAFE_HARDWARE_METRIC_SCHEMA,
+    memoryBytes: SAFE_HARDWARE_METRIC_SCHEMA,
+    vramBytes: SAFE_HARDWARE_METRIC_SCHEMA,
+  }),
+  reproducedFromRunId: portableIdentifier,
+  reproSourceRunReference: portableIdentifier,
+  reproSourceRunVerified: booleanValue,
+  createdAt: timestamp,
+  responseOutput: omitted("responseOutput"),
+  reproductionSnapshot: omitted("reproductionSnapshot"),
+  safeExportDisclosure: omitted(null),
+};
+
+const SAFE_EXPORT_PROJECTIONS: Record<number, Record<string, Record<number, SafeProjectionSchema>>> = {
+  [REPRO_BUNDLE_SCHEMA_VERSION]: {
+    single_model_benchmark: {
+      1: SAFE_SINGLE_MODEL_BENCHMARK_FIELDS,
+      2: SAFE_SINGLE_MODEL_BENCHMARK_FIELDS,
+    },
+  },
+};
+
+function isOmittedRule(rule: SafeProjectionRule): rule is { omit: string | null } {
+  return isRecord(rule) && Object.hasOwn(rule, "omit");
+}
+
+function projectSafeRecord(value: unknown, schema: SafeProjectionSchema, context: SafeProjectionContext): Record<string, unknown> | typeof DROP_SAFE_FIELD {
+  if (!isRecord(value)) {
+    context.omittedFields.add("invalid_fields");
+    return DROP_SAFE_FIELD;
+  }
+  const output: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (!Object.hasOwn(schema, key)) context.omittedFields.add("unknown_fields");
+  }
+  for (const [key, rule] of Object.entries(schema)) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (isOmittedRule(rule)) {
+      if (rule.omit !== null) context.omittedFields.add(rule.omit);
+      continue;
+    }
+    const child = typeof rule === "function"
+      ? rule(value[key], context)
+      : projectSafeRecord(value[key], rule, context);
+    if (child === DROP_SAFE_FIELD) context.omittedFields.add("invalid_fields");
+    else output[key] = child;
+  }
+  return output;
+}
+
+function projectSafeExportPayload(input: Record<string, unknown>, context: SafeProjectionContext): Record<string, unknown> {
+  const kind = input.kind;
+  const schemaVersion = input.schemaVersion;
+  const schema = typeof kind === "string" && typeof schemaVersion === "number"
+    ? SAFE_EXPORT_PROJECTIONS[REPRO_BUNDLE_SCHEMA_VERSION]?.[kind]?.[schemaVersion]
+    : undefined;
+  if (!schema) {
+    context.omittedFields.add("unsupported_payload_kind");
+    return {};
+  }
+  return projectSafeRecord(input, schema, context) as Record<string, unknown>;
 }
 
 function containsPrivateContent(value: unknown): boolean {
@@ -135,64 +336,21 @@ function containsPrivateContent(value: unknown): boolean {
   return true;
 }
 
-function omitPrivateContent(value: unknown, path: readonly string[], omittedFields: Set<string>): unknown {
-  if (Array.isArray(value)) return value.map((child) => omitPrivateContent(child, [...path, "[]"], omittedFields));
-  if (!isRecord(value)) return value;
-  const output: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    const childPath = [...path, key];
-    const fieldName = normalizedFieldName(key);
-    if (isPrivateContentKey(key) && (fieldName === "responseoutput" || fieldName === "reproductionsnapshot" || containsPrivateContent(child))) {
-      omittedFields.add(childPath.join("."));
-      continue;
-    }
-    output[key] = omitPrivateContent(child, childPath, omittedFields);
-  }
-  return output;
-}
-
-function collectChangedFieldPaths(source: unknown, exported: unknown, path: readonly string[], changedFields: Set<string>): void {
-  if (Array.isArray(source)) {
-    const exportedArray = Array.isArray(exported) ? exported : [];
-    if (exportedArray.length < source.length && path.length > 0) changedFields.add(path.join("."));
-    for (let index = 0; index < Math.min(source.length, exportedArray.length); index += 1) {
-      collectChangedFieldPaths(source[index], exportedArray[index], [...path, "[]"], changedFields);
-    }
-    return;
-  }
-  if (isRecord(source)) {
-    if (!isRecord(exported)) {
-      if (path.length > 0) changedFields.add(path.join("."));
-      return;
-    }
-    for (const [key, child] of Object.entries(source)) {
-      if (path.length === 0 && key === "safeExportDisclosure") continue;
-      const childPath = [...path, key];
-      if (!Object.hasOwn(exported, key)) changedFields.add(childPath.join("."));
-      else collectChangedFieldPaths(child, exported[key], childPath, changedFields);
-    }
-    return;
-  }
-  if (!Object.is(source, exported) && path.length > 0) changedFields.add(path.join("."));
-}
-
 function parseSafeExportDisclosure(value: unknown): ReproBundleSafeExportDisclosure | null {
   if (!isRecord(value) || value.mode !== "safe_non_exact"
-    || !Array.isArray(value.omittedFields) || !value.omittedFields.every((field) => typeof field === "string" && field.length <= 512)
-    || !Array.isArray(value.missingReproductionInputs) || !value.missingReproductionInputs.every((field) => typeof field === "string" && field.length <= 512)) {
+    || !Array.isArray(value.omittedFields) || value.omittedFields.length > MAX_SAFE_DISCLOSURE_ENTRIES
+    || !value.omittedFields.every((field) => typeof field === "string" && field.length <= 512)
+    || !Array.isArray(value.missingReproductionInputs) || value.missingReproductionInputs.length > MAX_SAFE_DISCLOSURE_ENTRIES
+    || !value.missingReproductionInputs.every((field) => typeof field === "string" && field.length <= 512)) {
     return null;
   }
+  const omittedFields = value.omittedFields.map((field) => SAFE_OMITTED_FIELD_VALUES.has(field as string) ? field as string : "unknown_fields");
+  const missingReproductionInputs = value.missingReproductionInputs.map((field) => SAFE_MISSING_INPUT_VALUES.has(field as string) ? field as string : "other_missing_input");
   return {
     mode: "safe_non_exact",
-    omittedFields: [...new Set(value.omittedFields as string[])].sort(),
-    missingReproductionInputs: [...new Set(value.missingReproductionInputs as string[])].sort(),
+    omittedFields: [...new Set(omittedFields)].sort(),
+    missingReproductionInputs: [...new Set(missingReproductionInputs)].sort(),
   };
-}
-
-function missingReproductionInput(path: string): boolean {
-  const finalField = normalizedFieldName(path.split(".").at(-1) ?? path);
-  return REPRODUCTION_INPUT_KEYS.has(finalField)
-    || ["prompt", "answer", "document", "instruction", "input", "base64", "encoded", "chunk"].some((part) => finalField.includes(part));
 }
 
 function hasSavedResponseOutput(input: Record<string, unknown>): boolean {
@@ -500,25 +658,23 @@ async function isValidResponseOutputSnapshot(value: unknown, payload: Record<str
 }
 
 export async function exportReproBundle(input: Record<string, unknown>): Promise<string> {
-  const inputWithoutResponseOutput = { ...input };
-  delete inputWithoutResponseOutput.responseOutput;
-  const omittedFields = new Set<string>();
-  if (Object.hasOwn(input, "responseOutput") || hasSavedResponseOutput(input)) omittedFields.add("responseOutput");
-  const payload = omitPrivateContent(sanitizeRecord(inputWithoutResponseOutput), [], omittedFields) as Record<string, unknown>;
-  collectChangedFieldPaths(input, payload, [], omittedFields);
-  const previousDisclosure = parseSafeExportDisclosure(payload.safeExportDisclosure);
-  delete payload.safeExportDisclosure;
-  for (const path of previousDisclosure?.omittedFields ?? []) omittedFields.add(path);
+  const context = { omittedFields: new Set<string>() };
+  const previousDisclosure = parseSafeExportDisclosure(input.safeExportDisclosure);
+  if (Object.hasOwn(input, "safeExportDisclosure") && !previousDisclosure) context.omittedFields.add("invalid_fields");
+  const payload = projectSafeExportPayload(input, context);
+  for (const field of previousDisclosure?.omittedFields ?? []) context.omittedFields.add(field);
 
   const missingReproductionInputs = new Set(previousDisclosure?.missingReproductionInputs ?? []);
-  for (const path of omittedFields) if (missingReproductionInput(path)) missingReproductionInputs.add(path);
-  if (payload.kind === "single_model_benchmark" && !Object.hasOwn(payload, "reproductionSnapshot")) {
-    missingReproductionInputs.add("reproductionSnapshot");
+  if (payload.kind === "single_model_benchmark") missingReproductionInputs.add("reproductionSnapshot");
+  else missingReproductionInputs.add("unsupported_payload");
+  if (isRecord(input.profileRevision) && Object.hasOwn(input.profileRevision, "systemPrompt")) {
+    missingReproductionInputs.add("profileRevision.systemPrompt");
   }
-  if (omittedFields.size > 0 || missingReproductionInputs.size > 0 || previousDisclosure) {
+  if (hasSavedResponseOutput(input)) context.omittedFields.add("responseOutput");
+  if (context.omittedFields.size > 0 || missingReproductionInputs.size > 0 || previousDisclosure) {
     payload.safeExportDisclosure = {
       mode: "safe_non_exact",
-      omittedFields: [...omittedFields].sort(),
+      omittedFields: [...context.omittedFields].sort(),
       missingReproductionInputs: [...missingReproductionInputs].sort(),
     } satisfies ReproBundleSafeExportDisclosure;
   }

@@ -162,6 +162,128 @@ async function legacyV1Bundle(payload: Record<string, unknown>): Promise<string>
 }
 
 describe("repro bundle", () => {
+  it("projects approved benchmark fields and discards unknown nested and array content without echoing keys", async () => {
+    const markerValues = [
+      "PA41_UNKNOWN_PROMPT_CANARY",
+      "PA41_UNKNOWN_RESPONSE_CANARY",
+      "PA41_UNKNOWN_DOCUMENT_CANARY",
+      "PA41_RAW_SAMPLE_CANARY",
+      "PA41_RESPONSE_OUTPUT_CANARY",
+    ];
+    const hostileKey = `attacker__${markerValues[0]}__key`;
+    const base = await sourcePayload();
+    const payload = {
+      ...base,
+      benchmarkContentHash: "a".repeat(64),
+      hardware: null,
+      profileRevision: {
+        ...base.profileRevision,
+        systemPrompt: markerValues[0],
+        extraSettings: { arbitrary: markerValues[1] },
+      },
+      sourceRun: { runId: "run-alpha", status: "completed", unexpected: markerValues[2] },
+      attempt: {
+        attemptId: "attempt-alpha",
+        status: "completed",
+        responseSummary: {
+          responseTextByteCount: markerValues[4].length,
+          toolCallCount: 1,
+          usage: { promptTokens: 11, completionTokens: 7, totalTokens: 18, note: markerValues[1] },
+          timing: { totalDurationNs: 1_000, evalDurationNs: 700, arbitrary: markerValues[2] },
+        },
+        hostHardwareTelemetry: {
+          scope: "host",
+          platform: "windows",
+          rawSamples: [[0, markerValues[3], null, 2_048]],
+          samplesTruncated: false,
+          cpuUtilizationPercent: { value: 42, status: "available", sampleCount: 3, intervalCount: 2, source: markerValues[1] },
+          surprise: [{ nested: [markerValues[2]] }],
+        },
+        [hostileKey]: [{ nested: { text: markerValues[0] } }],
+      },
+      responseOutput: { runId: "run-alpha", attemptId: "attempt-alpha", byteCount: markerValues[4].length, sha256: "0".repeat(64), text: markerValues[4] },
+      unknownObject: { nested: [{ blob: markerValues[2] }, { payload: [markerValues[1]] }] },
+    };
+    const sourceBefore = structuredClone(payload);
+
+    const serialized = await exportReproBundle(payload);
+    const exported = JSON.parse(serialized) as { payload: Record<string, any>; integrity: { files: Array<{ sha256: string; bytes: number }> } };
+    const disclosure = exported.payload.safeExportDisclosure as { mode: string; omittedFields: string[]; missingReproductionInputs: string[] };
+
+    for (const marker of markerValues) expect(serialized).not.toContain(marker);
+    expect(serialized).not.toContain(hostileKey);
+    expect(exported.payload).toHaveProperty("kind", "single_model_benchmark");
+    expect(exported.payload).toHaveProperty("runId", "run-alpha");
+    expect(exported.payload).toHaveProperty("benchmarkContentHash", "a".repeat(64));
+    expect(exported.payload.hardware).toBeNull();
+    expect(exported.payload).toHaveProperty("attempt.responseSummary.usage.promptTokens", 11);
+    expect(exported.payload).toHaveProperty("attempt.responseSummary.timing.totalDurationNs", 1_000);
+    expect(exported.payload).not.toHaveProperty("profileRevision.systemPrompt");
+    expect(exported.payload).not.toHaveProperty("attempt.hostHardwareTelemetry.rawSamples");
+    expect(Object.hasOwn(exported.payload.attempt, hostileKey)).toBe(false);
+    expect(disclosure.mode).toBe("safe_non_exact");
+    expect(disclosure.omittedFields).toContain("unknown_fields");
+    expect(disclosure.omittedFields).not.toContain(hostileKey);
+    expect(disclosure.omittedFields.every((field) => [
+      "unknown_fields",
+      "invalid_fields",
+      "profileRevision.systemPrompt",
+      "attempt.hostHardwareTelemetry.rawSamples",
+      "responseOutput",
+      "reproductionSnapshot",
+    ].includes(field))).toBe(true);
+    expect(payload).toEqual(sourceBefore);
+
+    const imported = await importReproBundle(serialized);
+    expect(imported.integrityVerified).toBe(true);
+    expect(imported.safeExportDisclosure?.mode).toBe("safe_non_exact");
+    expect(imported.safeExportDisclosure?.missingReproductionInputs).toContain("reproductionSnapshot");
+  });
+
+  it("drops unrecognized payload kinds without reflecting their data or kind string", async () => {
+    const unrecognizedKind = "attacker-kind-PA41_PRIVATE_CANARY";
+    const hostileKey = "arbitrary-untrusted-key-PA41_PRIVATE_CANARY";
+    const serialized = await exportReproBundle({
+      schemaVersion: 2,
+      kind: unrecognizedKind,
+      runId: "run-alpha",
+      [hostileKey]: { nested: ["PA41_PRIVATE_CANARY"] },
+      safeExportDisclosure: { mode: "safe_non_exact", omittedFields: [hostileKey], missingReproductionInputs: [hostileKey] },
+    });
+    const exported = JSON.parse(serialized) as { payload: Record<string, unknown> };
+
+    expect(serialized).not.toContain("PA41_PRIVATE_CANARY");
+    expect(serialized).not.toContain(unrecognizedKind);
+    expect(serialized).not.toContain(hostileKey);
+    expect(exported.payload).not.toHaveProperty("kind");
+    expect(exported.payload).not.toHaveProperty("runId");
+    expect(exported.payload).toMatchObject({ safeExportDisclosure: { mode: "safe_non_exact" } });
+  });
+
+  it("drops malformed known values and invalid digests instead of trusting their field names", async () => {
+    const payload = {
+      ...await sourcePayload(),
+      benchmarkContentHash: "PA41_INVALID_HASH_CANARY",
+      anotherHash: "PA41_INVALID_OTHER_HASH_CANARY",
+      attempt: {
+        attemptId: "attempt-alpha",
+        responseSummary: {
+          usage: { promptTokens: "PA41_INVALID_COUNT_CANARY", completionTokens: 2, totalTokens: 3 },
+        },
+      },
+    };
+    const serialized = await exportReproBundle(payload);
+    const exported = JSON.parse(serialized) as { payload: Record<string, any> };
+
+    expect(serialized).not.toContain("PA41_INVALID_HASH_CANARY");
+    expect(serialized).not.toContain("PA41_INVALID_OTHER_HASH_CANARY");
+    expect(serialized).not.toContain("PA41_INVALID_COUNT_CANARY");
+    expect(exported.payload).not.toHaveProperty("benchmarkContentHash");
+    expect(exported.payload).not.toHaveProperty("anotherHash");
+    expect(exported.payload).not.toHaveProperty("attempt.responseSummary.usage.promptTokens");
+    expect(exported.payload.safeExportDisclosure.omittedFields).toContain("invalid_fields");
+  });
+
   it("safe exports remove private content recursively and report the exact reproduction gap", async () => {
     const { payload, markers } = await privacyMarkerPayload();
     const serialized = await exportReproBundle(payload);
@@ -190,15 +312,13 @@ describe("repro bundle", () => {
     expect(imported.safeExportDisclosure).toEqual({
       mode: "safe_non_exact",
       omittedFields: [
-        "additionalContent.nested.responseText",
-        "additionalContent.promptText",
         "attempt.hostHardwareTelemetry.rawSamples",
         "profileRevision.systemPrompt",
         "reproductionSnapshot",
         "responseOutput",
+        "unknown_fields",
       ],
       missingReproductionInputs: [
-        "additionalContent.promptText",
         "profileRevision.systemPrompt",
         "reproductionSnapshot",
       ],
@@ -223,8 +343,12 @@ describe("repro bundle", () => {
     expect(sourceRecord).toEqual(sourceRecordBefore);
   });
 
-  it("filters credential fields and omits private profile prompts from the safe export", async () => {
-    const bundle = await exportReproBundle({ runId: "run-alpha", systemPrompt: "PA41_PROFILE_PROMPT_CANARY", apiKey: "PA41_API_KEY_CANARY", nested: { password: "PA41_PASSWORD_CANARY" } });
+  it("filters unknown credential fields and omits private profile prompts from the safe export", async () => {
+    const payload = await sourcePayload() as Record<string, any>;
+    payload.profileRevision.systemPrompt = "PA41_PROFILE_PROMPT_CANARY";
+    payload.apiKey = "PA41_API_KEY_CANARY";
+    payload.nested = { password: "PA41_PASSWORD_CANARY" };
+    const bundle = await exportReproBundle(payload);
     expect(bundle).not.toContain("PA41_API_KEY_CANARY");
     expect(bundle).not.toContain("PA41_PASSWORD_CANARY");
     expect(bundle).not.toContain("PA41_PROFILE_PROMPT_CANARY");
@@ -234,8 +358,8 @@ describe("repro bundle", () => {
     expect(imported.reproductionSnapshotVerified).toBe(false);
     expect(imported.payload.runId).toBe("run-alpha");
     expect(imported.safeExportDisclosure?.mode).toBe("safe_non_exact");
-    expect(imported.safeExportDisclosure?.omittedFields).toEqual(expect.arrayContaining(["apiKey", "nested.password", "systemPrompt"]));
-    expect(imported.safeExportDisclosure?.missingReproductionInputs).toEqual(["systemPrompt"]);
+    expect(imported.safeExportDisclosure?.omittedFields).toEqual(expect.arrayContaining(["unknown_fields", "profileRevision.systemPrompt"]));
+    expect(imported.safeExportDisclosure?.missingReproductionInputs).toEqual(["profileRevision.systemPrompt", "reproductionSnapshot"]);
   });
 
   it("omits saved response output and verifies the safe bundle integrity", async () => {
@@ -548,13 +672,12 @@ describe("repro bundle", () => {
       .rejects.toMatchObject({ name: "ReproBundleImportError", code: "invalid_reproduction_snapshot" });
   });
 
-  it("rejects bundles whose integrity envelope would exceed the import size limit", async () => {
-    const values = Array.from({ length: 32 }, () => "x".repeat(256_000));
-    values.push("");
-    const baseBody = canonicalJson({ schemaVersion: 3, kind: "prompt_arena_repro_bundle", payload: { values } });
-    values[32] = "x".repeat(MAX_REPRO_BUNDLE_BYTES - new TextEncoder().encode(baseBody).byteLength - 16);
+  it("discards an oversized unknown field before serializing the bundle", async () => {
+    const oversizedValue = "x".repeat(MAX_REPRO_BUNDLE_BYTES + 1);
+    const serialized = await exportReproBundle({ schemaVersion: 2, kind: "unrecognized_kind", oversizedValue });
 
-    await expect(exportReproBundle({ values })).rejects.toThrow("bounded export limit");
+    expect(serialized).not.toContain(oversizedValue);
+    expect(new TextEncoder().encode(serialized).byteLength).toBeLessThan(MAX_REPRO_BUNDLE_BYTES);
   });
 
   it("omits a maximum-size response before enforcing the total bundle limit", async () => {
