@@ -97,6 +97,111 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+export type ReproBundleSafeExportDisclosure = {
+  mode: "safe_non_exact";
+  omittedFields: string[];
+  missingReproductionInputs: string[];
+};
+
+const PRIVATE_CONTENT_KEYS = new Set([
+  "answer", "answertext", "benchmarkdocument", "content", "contenttext", "document", "documentjson",
+  "documentjsonbase64chunks", "expected", "expectedanswer", "expectedtext", "output", "outputtext",
+  "prompt", "prompttemplate", "prompttext", "prompts", "rawsamples", "referenceanswer", "reproductionsnapshot",
+  "response", "responseoutput", "responsetext", "systemprompt", "text",
+]);
+const REPRODUCTION_INPUT_KEYS = new Set([
+  "answer", "answertext", "benchmarkdocument", "content", "contenttext", "document", "documentjson",
+  "documentjsonbase64chunks", "expected", "expectedanswer", "expectedtext", "prompt", "prompttemplate",
+  "prompttext", "prompts", "reproductionsnapshot", "systemprompt",
+]);
+const PRIVATE_CONTENT_NAME_PARTS = ["prompt", "response", "answer", "completion", "transcript", "message", "document", "instruction", "raw", "base64", "encoded", "chunk", "text", "description", "comment", "note", "body", "input"];
+const SAFE_AGGREGATE_FIELDS = new Set(["responsesummary", "responsetextbytecount", "prompttokens", "prompttokencount", "promptevaluationdurationms", "inputtokens", "inputtokencount"]);
+
+function normalizedFieldName(value: string): string {
+  return value.replace(/[^a-z0-9]/giu, "").toLowerCase();
+}
+
+function isPrivateContentKey(key: string): boolean {
+  const normalized = normalizedFieldName(key);
+  if (SAFE_AGGREGATE_FIELDS.has(normalized) || normalized.endsWith("hash")) return false;
+  return PRIVATE_CONTENT_KEYS.has(normalized) || PRIVATE_CONTENT_NAME_PARTS.some((part) => normalized.includes(part));
+}
+
+function containsPrivateContent(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === "string") return value.length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (isRecord(value)) return Object.keys(value).length > 0;
+  return true;
+}
+
+function omitPrivateContent(value: unknown, path: readonly string[], omittedFields: Set<string>): unknown {
+  if (Array.isArray(value)) return value.map((child) => omitPrivateContent(child, [...path, "[]"], omittedFields));
+  if (!isRecord(value)) return value;
+  const output: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    const childPath = [...path, key];
+    const fieldName = normalizedFieldName(key);
+    if (isPrivateContentKey(key) && (fieldName === "responseoutput" || fieldName === "reproductionsnapshot" || containsPrivateContent(child))) {
+      omittedFields.add(childPath.join("."));
+      continue;
+    }
+    output[key] = omitPrivateContent(child, childPath, omittedFields);
+  }
+  return output;
+}
+
+function collectChangedFieldPaths(source: unknown, exported: unknown, path: readonly string[], changedFields: Set<string>): void {
+  if (Array.isArray(source)) {
+    const exportedArray = Array.isArray(exported) ? exported : [];
+    if (exportedArray.length < source.length && path.length > 0) changedFields.add(path.join("."));
+    for (let index = 0; index < Math.min(source.length, exportedArray.length); index += 1) {
+      collectChangedFieldPaths(source[index], exportedArray[index], [...path, "[]"], changedFields);
+    }
+    return;
+  }
+  if (isRecord(source)) {
+    if (!isRecord(exported)) {
+      if (path.length > 0) changedFields.add(path.join("."));
+      return;
+    }
+    for (const [key, child] of Object.entries(source)) {
+      if (path.length === 0 && key === "safeExportDisclosure") continue;
+      const childPath = [...path, key];
+      if (!Object.hasOwn(exported, key)) changedFields.add(childPath.join("."));
+      else collectChangedFieldPaths(child, exported[key], childPath, changedFields);
+    }
+    return;
+  }
+  if (!Object.is(source, exported) && path.length > 0) changedFields.add(path.join("."));
+}
+
+function parseSafeExportDisclosure(value: unknown): ReproBundleSafeExportDisclosure | null {
+  if (!isRecord(value) || value.mode !== "safe_non_exact"
+    || !Array.isArray(value.omittedFields) || !value.omittedFields.every((field) => typeof field === "string" && field.length <= 512)
+    || !Array.isArray(value.missingReproductionInputs) || !value.missingReproductionInputs.every((field) => typeof field === "string" && field.length <= 512)) {
+    return null;
+  }
+  return {
+    mode: "safe_non_exact",
+    omittedFields: [...new Set(value.omittedFields as string[])].sort(),
+    missingReproductionInputs: [...new Set(value.missingReproductionInputs as string[])].sort(),
+  };
+}
+
+function missingReproductionInput(path: string): boolean {
+  const finalField = normalizedFieldName(path.split(".").at(-1) ?? path);
+  return REPRODUCTION_INPUT_KEYS.has(finalField)
+    || ["prompt", "answer", "document", "instruction", "input", "base64", "encoded", "chunk"].some((part) => finalField.includes(part));
+}
+
+function hasSavedResponseOutput(input: Record<string, unknown>): boolean {
+  if (Object.hasOwn(input, "responseOutput")) return containsPrivateContent(input.responseOutput);
+  if (!isRecord(input.attempt) || !isRecord(input.attempt.responseSummary)) return false;
+  const byteCount = input.attempt.responseSummary.responseTextByteCount;
+  return typeof byteCount === "number" && byteCount > 0;
+}
+
 /** Encodes the exact canonical UTF-8 bytes without sanitizer-sensitive control characters. */
 export function encodeReproBenchmarkDocumentChunks(documentJson: string): string[] {
   const bytes = new TextEncoder().encode(documentJson);
@@ -395,16 +500,27 @@ async function isValidResponseOutputSnapshot(value: unknown, payload: Record<str
 }
 
 export async function exportReproBundle(input: Record<string, unknown>): Promise<string> {
-  const { responseOutput: responseOutputInput, ...inputWithoutResponseOutput } = input;
-  const payload = sanitizeRecord(inputWithoutResponseOutput);
-  if (responseOutputInput !== undefined) {
-    if (!await isValidResponseOutputSnapshot(responseOutputInput, payload)) {
-      throw new Error("The Repro Bundle response output is incomplete, over the size limit, or does not match its saved attempt.");
-    }
-    payload.responseOutput = responseOutputInput as ReproResponseOutputSnapshot;
+  const inputWithoutResponseOutput = { ...input };
+  delete inputWithoutResponseOutput.responseOutput;
+  const omittedFields = new Set<string>();
+  if (Object.hasOwn(input, "responseOutput") || hasSavedResponseOutput(input)) omittedFields.add("responseOutput");
+  const payload = omitPrivateContent(sanitizeRecord(inputWithoutResponseOutput), [], omittedFields) as Record<string, unknown>;
+  collectChangedFieldPaths(input, payload, [], omittedFields);
+  const previousDisclosure = parseSafeExportDisclosure(payload.safeExportDisclosure);
+  delete payload.safeExportDisclosure;
+  for (const path of previousDisclosure?.omittedFields ?? []) omittedFields.add(path);
+
+  const missingReproductionInputs = new Set(previousDisclosure?.missingReproductionInputs ?? []);
+  for (const path of omittedFields) if (missingReproductionInput(path)) missingReproductionInputs.add(path);
+  if (payload.kind === "single_model_benchmark" && !Object.hasOwn(payload, "reproductionSnapshot")) {
+    missingReproductionInputs.add("reproductionSnapshot");
   }
-  if (isRecord(payload.reproductionSnapshot) && payload.kind === "single_model_benchmark") {
-    if (!await reproRunRequest(payload)) throw new Error("The Repro Bundle benchmark snapshot is incomplete or does not match its immutable identity.");
+  if (omittedFields.size > 0 || missingReproductionInputs.size > 0 || previousDisclosure) {
+    payload.safeExportDisclosure = {
+      mode: "safe_non_exact",
+      omittedFields: [...omittedFields].sort(),
+      missingReproductionInputs: [...missingReproductionInputs].sort(),
+    } satisfies ReproBundleSafeExportDisclosure;
   }
   const body = { schemaVersion: REPRO_BUNDLE_SCHEMA_VERSION, kind: "prompt_arena_repro_bundle", payload };
   const canonical = canonicalJson(body);
@@ -464,6 +580,7 @@ export async function importReproBundle(serialized: string, context: ReproImport
   schemaMigration: ReproBundleSchemaMigration;
   integrityVerified: true;
   reproductionSnapshotVerified: boolean;
+  safeExportDisclosure: ReproBundleSafeExportDisclosure | null;
   differences: ReproBundleDifference[];
 }> {
   if (new TextEncoder().encode(serialized).byteLength > MAX_REPRO_BUNDLE_BYTES) throw new ReproBundleImportError("too_large", "Repro bundle exceeds the bounded import limit.");
@@ -490,6 +607,11 @@ export async function importReproBundle(serialized: string, context: ReproImport
 
   const sourceSchemaVersion = root.schemaVersion as 1 | 2 | 3;
   const payload = root.payload;
+  const hasSafeExportDisclosure = Object.hasOwn(payload, "safeExportDisclosure");
+  const exportDisclosure = hasSafeExportDisclosure ? parseSafeExportDisclosure(payload.safeExportDisclosure) : null;
+  if (hasSafeExportDisclosure && !exportDisclosure) {
+    throw new ReproBundleImportError("invalid_shape", "Repro bundle safe-export disclosure is invalid.");
+  }
   if (Object.hasOwn(payload, "responseOutput") && !await isValidResponseOutputSnapshot(payload.responseOutput, payload)) {
     throw new ReproBundleImportError("invalid_response_output", "The saved response output is inconsistent, over the size limit, or does not match its attempt.");
   }
@@ -529,6 +651,7 @@ export async function importReproBundle(serialized: string, context: ReproImport
     },
     integrityVerified: true,
     reproductionSnapshotVerified: request !== null,
+    safeExportDisclosure: exportDisclosure,
     differences,
   };
 }

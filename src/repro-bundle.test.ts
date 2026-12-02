@@ -87,6 +87,67 @@ async function sourcePayload() {
   };
 }
 
+async function privacyMarkerPayload() {
+  const payload = await sourcePayload() as Record<string, any>;
+  const markers = {
+    profilePrompt: "PA41_PROFILE_PROMPT_CANARY",
+    response: "PA41_RESPONSE_CANARY",
+    benchmark: "PA41_BENCHMARK_PROMPT_CANARY",
+    telemetry: "PA41_TELEMETRY_CANARY",
+    nestedPrompt: "PA41_NESTED_PROMPT_CANARY",
+    nestedResponse: "PA41_NESTED_RESPONSE_CANARY",
+  };
+  (payload.profileRevision as Record<string, unknown>).systemPrompt = markers.profilePrompt;
+  const privateBenchmark = structuredClone(benchmarkDocument) as Record<string, any>;
+  privateBenchmark.benchmarkVersion.tasks[0].prompt = markers.benchmark;
+  privateBenchmark.benchmarkVersion.tasks[0].cases[0].prompt = markers.benchmark;
+  const benchmarkContentHash = await sha256(canonicalJson(privateBenchmark));
+  payload.benchmarkContentHash = benchmarkContentHash;
+  const snapshot = payload.reproductionSnapshot as { benchmark: { contentHash: string; documentJsonBase64Chunks: string[] } };
+  snapshot.benchmark.contentHash = benchmarkContentHash;
+  snapshot.benchmark.documentJsonBase64Chunks = encodeReproBenchmarkDocumentChunks(canonicalJson(privateBenchmark));
+  payload.sourceRun = { runId: "run-alpha" };
+  payload.attempt = {
+    attemptId: "attempt-alpha",
+    hostHardwareTelemetry: {
+      scope: "host",
+      platform: "windows",
+      rawSamples: [[0, markers.telemetry, null, 2_048]],
+      samplesTruncated: false,
+    },
+  };
+  payload.responseOutput = {
+    runId: "run-alpha",
+    attemptId: "attempt-alpha",
+    byteCount: new TextEncoder().encode(markers.response).byteLength,
+    sha256: await sha256(markers.response),
+    text: markers.response,
+  };
+  payload.additionalContent = {
+    promptText: markers.nestedPrompt,
+    nested: { responseText: markers.nestedResponse },
+  };
+  return { payload, markers };
+}
+
+function decodedEmbeddedContent(value: unknown, key = "", output: string[] = []): string[] {
+  if (typeof value === "string" && /(base64|encoded|chunks)/iu.test(key)) {
+    try {
+      const binary = atob(value);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+      output.push(new TextDecoder("utf-8", { fatal: false }).decode(bytes));
+    } catch {
+      // Invalid or non-base64 values are not embedded text.
+    }
+  } else if (Array.isArray(value)) {
+    for (const child of value) decodedEmbeddedContent(child, key, output);
+  } else if (value && typeof value === "object") {
+    for (const [childKey, child] of Object.entries(value)) decodedEmbeddedContent(child, childKey, output);
+  }
+  return output;
+}
+
 async function bundleWithSchema(schemaVersion: 1 | 2 | 3, payload: Record<string, unknown>): Promise<string> {
   const body = { schemaVersion, kind: "prompt_arena_repro_bundle", payload };
   const canonical = canonicalJson(body);
@@ -101,25 +162,89 @@ async function legacyV1Bundle(payload: Record<string, unknown>): Promise<string>
 }
 
 describe("repro bundle", () => {
-  it("filters sensitive-keyed fields, retains profile prompts for review, and verifies integrity", async () => {
-    const bundle = await exportReproBundle({ runId: "run-alpha", systemPrompt: "Private profile instruction", apiKey: "do-not-export", nested: { password: "secret" } });
-    expect(bundle).not.toContain("do-not-export");
-    expect(bundle).not.toContain("secret");
-    expect(bundle).toContain("Private profile instruction");
+  it("safe exports remove private content recursively and report the exact reproduction gap", async () => {
+    const { payload, markers } = await privacyMarkerPayload();
+    const serialized = await exportReproBundle(payload);
+    const exported = JSON.parse(serialized) as { schemaVersion: number; kind: string; payload: Record<string, any>; integrity: { files: Array<{ path: string; sha256: string; bytes: number }> } };
+
+    for (const marker of Object.values(markers)) expect(serialized).not.toContain(marker);
+    expect(decodedEmbeddedContent(exported)).not.toContain(markers.benchmark);
+    expect(exported.payload).not.toHaveProperty("profileRevision.systemPrompt");
+    expect(exported.payload).not.toHaveProperty("responseOutput");
+    expect(exported.payload).not.toHaveProperty("reproductionSnapshot");
+    expect(exported.payload).not.toHaveProperty("attempt.hostHardwareTelemetry.rawSamples");
+    expect(exported.payload).not.toHaveProperty("additionalContent.promptText");
+    expect(exported.payload).not.toHaveProperty("additionalContent.nested.responseText");
+
+    const canonical = canonicalJson({ schemaVersion: exported.schemaVersion, kind: exported.kind, payload: exported.payload });
+    expect(exported.integrity.files[0]).toEqual({
+      path: "bundle.json",
+      sha256: await sha256(canonical),
+      bytes: new TextEncoder().encode(canonical).byteLength,
+    });
+
+    const imported = await importReproBundle(serialized);
+    expect(imported.integrityVerified).toBe(true);
+    expect(imported.reproductionSnapshotVerified).toBe(false);
+    expect(await reproRunRequest(imported.payload)).toBeNull();
+    expect(imported.safeExportDisclosure).toEqual({
+      mode: "safe_non_exact",
+      omittedFields: [
+        "additionalContent.nested.responseText",
+        "additionalContent.promptText",
+        "attempt.hostHardwareTelemetry.rawSamples",
+        "profileRevision.systemPrompt",
+        "reproductionSnapshot",
+        "responseOutput",
+      ],
+      missingReproductionInputs: [
+        "additionalContent.promptText",
+        "profileRevision.systemPrompt",
+        "reproductionSnapshot",
+      ],
+    });
+    expect(imported.payload.profileRevision).not.toHaveProperty("systemPrompt");
+    expect(imported.payload).not.toHaveProperty("responseOutput");
+    expect(imported.payload).not.toHaveProperty("reproductionSnapshot");
+    expect((imported.payload.attempt as Record<string, any>).hostHardwareTelemetry).not.toHaveProperty("rawSamples");
+    expect(imported.payload).not.toHaveProperty("hardware");
+  });
+
+  it("does not mutate the source run or stored source record while creating a safe export", async () => {
+    const { payload } = await privacyMarkerPayload();
+    const sourceRun = payload.sourceRun;
+    const sourceRecord = { recordId: "benchmark-run-alpha", kind: "single_model_benchmark", payload };
+    const sourceRunBefore = structuredClone(sourceRun);
+    const sourceRecordBefore = structuredClone(sourceRecord);
+
+    await exportReproBundle(payload);
+
+    expect(sourceRun).toEqual(sourceRunBefore);
+    expect(sourceRecord).toEqual(sourceRecordBefore);
+  });
+
+  it("filters credential fields and omits private profile prompts from the safe export", async () => {
+    const bundle = await exportReproBundle({ runId: "run-alpha", systemPrompt: "PA41_PROFILE_PROMPT_CANARY", apiKey: "PA41_API_KEY_CANARY", nested: { password: "PA41_PASSWORD_CANARY" } });
+    expect(bundle).not.toContain("PA41_API_KEY_CANARY");
+    expect(bundle).not.toContain("PA41_PASSWORD_CANARY");
+    expect(bundle).not.toContain("PA41_PROFILE_PROMPT_CANARY");
     expect(JSON.parse(bundle).schemaVersion).toBe(REPRO_BUNDLE_SCHEMA_VERSION);
     const imported = await importReproBundle(bundle);
     expect(imported.integrityVerified).toBe(true);
     expect(imported.reproductionSnapshotVerified).toBe(false);
     expect(imported.payload.runId).toBe("run-alpha");
+    expect(imported.safeExportDisclosure?.mode).toBe("safe_non_exact");
+    expect(imported.safeExportDisclosure?.omittedFields).toEqual(expect.arrayContaining(["apiKey", "nested.password", "systemPrompt"]));
+    expect(imported.safeExportDisclosure?.missingReproductionInputs).toEqual(["systemPrompt"]);
   });
 
-  it("exports and verifies the exact saved response output while filtering credential-keyed fields", async () => {
+  it("omits saved response output and verifies the safe bundle integrity", async () => {
     const payload = {
       ...await sourcePayload(),
       sourceRun: { runId: "run-alpha" },
       attempt: { attemptId: "attempt-alpha" },
     };
-    const text = "The answer is 42.\nUnicode: café 🧪";
+    const text = "PA41_RESPONSE_OUTPUT_CANARY";
     const responseOutput = {
       runId: "run-alpha",
       attemptId: "attempt-alpha",
@@ -132,11 +257,13 @@ describe("repro bundle", () => {
     const imported = await importReproBundle(serialized);
 
     expect(serialized).not.toContain("must-not-export");
-    expect(imported.payload.responseOutput).toEqual(responseOutput);
+    expect(serialized).not.toContain(text);
+    expect(imported.payload).not.toHaveProperty("responseOutput");
+    expect(imported.safeExportDisclosure?.omittedFields).toContain("responseOutput");
     expect(imported.integrityVerified).toBe(true);
   });
 
-  it.each([4_096, 4_097, 8_192])("preserves %i retained host samples and their count through bundle export and reload", async (sampleCount) => {
+  it.each([4_096, 4_097, 8_192])("omits %i raw host samples while retaining aggregate counts", async (sampleCount) => {
     const rawSamples = Array.from({ length: sampleCount }, (_, index) => [index, "1000", "900", 2048 + index] as [number, string, string, number]);
     const payload = {
       ...await sourcePayload(),
@@ -163,10 +290,10 @@ describe("repro bundle", () => {
     const telemetry = attempt.hostHardwareTelemetry;
     const cpu = telemetry.cpuUtilizationPercent as { sampleCount: number };
 
-    expect(telemetry.rawSamples).toHaveLength(sampleCount);
-    expect((telemetry.rawSamples as unknown[])[sampleCount - 1]).toEqual([sampleCount - 1, "1000", "900", 2_047 + sampleCount]);
+    expect(telemetry).not.toHaveProperty("rawSamples");
     expect(cpu.sampleCount).toBe(sampleCount);
     expect(telemetry.samplesTruncated).toBe(false);
+    expect(reloaded.safeExportDisclosure?.omittedFields).toContain("attempt.hostHardwareTelemetry.rawSamples");
     expect(reloaded.integrityVerified).toBe(true);
   });
 
@@ -194,7 +321,7 @@ describe("repro bundle", () => {
     expect(recordArrayLimitAtPath([...samplesPath, "[]", "values"])).toBe(4_096);
   });
 
-  it("rejects an oversized, mismatched, or tampered response output snapshot", async () => {
+  it("rejects an oversized, mismatched, or tampered legacy response output snapshot on import", async () => {
     const payload = { ...await sourcePayload(), attempt: { attemptId: "attempt-alpha" } };
     const text = "saved response";
     const validOutput = {
@@ -204,11 +331,6 @@ describe("repro bundle", () => {
       sha256: await sha256(text),
       text,
     };
-
-    await expect(exportReproBundle({ ...payload, responseOutput: { ...validOutput, byteCount: MAX_REPRO_RESPONSE_OUTPUT_BYTES + 1 } }))
-      .rejects.toThrow("response output is incomplete");
-    await expect(exportReproBundle({ ...payload, responseOutput: { ...validOutput, attemptId: "another-attempt" } }))
-      .rejects.toThrow("response output is incomplete");
 
     const tampered = { ...payload, responseOutput: { ...validOutput, sha256: "c".repeat(64) } };
     await expect(importReproBundle(await bundleWithSchema(3, tampered)))
@@ -270,7 +392,7 @@ describe("repro bundle", () => {
 
   it("produces identical verified rerun inputs from repeated imports", async () => {
     const payload = await sourcePayload();
-    const serialized = await exportReproBundle(payload);
+    const serialized = await bundleWithSchema(3, payload);
     const firstImport = await importReproBundle(serialized);
     const secondImport = await importReproBundle(serialized);
     const firstRequest = await reproRunRequest(firstImport.payload);
@@ -298,7 +420,7 @@ describe("repro bundle", () => {
     snapshot.benchmark.contentHash = benchmarkContentHash;
     snapshot.benchmark.documentJsonBase64Chunks = encodeReproBenchmarkDocumentChunks(rustCanonicalDocument);
 
-    const exported = await exportReproBundle(payload);
+    const exported = await bundleWithSchema(3, payload);
     const imported = await importReproBundle(exported);
     const request = await reproRunRequest(imported.payload);
 
@@ -314,7 +436,7 @@ describe("repro bundle", () => {
     const seededPayload = structuredClone(payload);
     const snapshot = seededPayload.reproductionSnapshot as { executionControls: { seed: number | null; randomnessControl: string } };
     snapshot.executionControls = { seed: 42, randomnessControl: "seeded" };
-    const imported = await importReproBundle(await exportReproBundle(seededPayload));
+    const imported = await importReproBundle(await bundleWithSchema(3, seededPayload));
     expect(imported.reproductionSnapshotVerified).toBe(true);
     expect(imported.differences).toContainEqual({ kind: "seed_control_unsupported" });
     expect((await reproRunRequest(imported.payload))?.executionControls).toEqual({ seed: 42, randomnessControl: "seeded" });
@@ -435,7 +557,7 @@ describe("repro bundle", () => {
     await expect(exportReproBundle({ values })).rejects.toThrow("bounded export limit");
   });
 
-  it("enforces the total bundle limit when a maximum-size response output is included", async () => {
+  it("omits a maximum-size response before enforcing the total bundle limit", async () => {
     const payload = {
       ...await sourcePayload(),
       attempt: { attemptId: "attempt-alpha" },
@@ -450,8 +572,10 @@ describe("repro bundle", () => {
       text,
     };
 
-    await expect(exportReproBundle({ ...payload, responseOutput }))
-      .rejects.toThrow("bounded export limit");
+    const serialized = await exportReproBundle({ ...payload, responseOutput });
+    expect(serialized).not.toContain(text);
+    expect(new TextEncoder().encode(serialized).byteLength).toBeLessThan(MAX_REPRO_BUNDLE_BYTES);
+    expect((await importReproBundle(serialized)).safeExportDisclosure?.omittedFields).toContain("responseOutput");
   });
 
   it("checks the original manifest before applying v1 envelope migration", async () => {
@@ -467,7 +591,7 @@ describe("repro bundle", () => {
       .rejects.toMatchObject({ name: "ReproBundleImportError", code: "integrity_mismatch" });
   });
 
-  it("keeps legacy evidence unchanged when re-exported inside a v3 envelope", async () => {
+  it("labels legacy evidence as safe and non-exact when re-exported inside a v3 envelope", async () => {
     const payload = { schemaVersion: 1, kind: "single_model_benchmark", runId: "run-alpha", benchmarkVersionId: "logic@1", taskId: "reasoning", caseId: "case-1", profileRevision: { profileRevisionId: "profile-alpha@2" } };
     const importedV1 = await importReproBundle(await legacyV1Bundle(payload));
     const importedV3 = await importReproBundle(await exportReproBundle(importedV1.payload));
@@ -480,14 +604,19 @@ describe("repro bundle", () => {
       payloadPreserved: true,
       legacySingleModelReadOnlyReason: "legacy_payload_has_no_v2_identity_proof",
     });
-    expect(importedV3.payload).toEqual(importedV1.payload);
+    expect(importedV3.payload).toMatchObject(importedV1.payload);
+    expect(importedV3.safeExportDisclosure).toMatchObject({
+      mode: "safe_non_exact",
+      omittedFields: [],
+      missingReproductionInputs: ["reproductionSnapshot"],
+    });
     expect(await reproRunRequest(importedV3.payload)).toBeNull();
   });
 
   it("returns typed environment and missing-artifact differences", async () => {
     const source = await sourcePayload();
     const payload = { ...source, hardware: { platform: "windows" } };
-    const imported = await importReproBundle(await exportReproBundle(payload), { availableRuntimes: [], availableModels: [], platform: "linux" });
+    const imported = await importReproBundle(await bundleWithSchema(3, payload), { availableRuntimes: [], availableModels: [], platform: "linux" });
     expect(imported.differences).toEqual([
       { kind: "runtime_unavailable", value: "ollama" },
       { kind: "model_unavailable", value: "alpha" },
@@ -500,7 +629,7 @@ describe("repro bundle", () => {
     snapshot.modelArtifact.digest = null;
     const profile = noHash.profileRevision as Record<string, unknown>;
     profile.modelDigest = null;
-    const noHashImported = await importReproBundle(await exportReproBundle(noHash));
+    const noHashImported = await importReproBundle(await bundleWithSchema(3, noHash));
     expect(noHashImported.differences).toContainEqual({ kind: "model_artifact_hash_unavailable" });
   });
 

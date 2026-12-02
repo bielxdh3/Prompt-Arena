@@ -9,7 +9,6 @@ import {
   readBenchmarkVersion,
   readBenchmarkVersions,
   readArenaSummaries,
-  readAttemptResponse,
   readBlindEvaluation,
   readLiveProfileModelIdentity,
   readProfileRevisions,
@@ -42,7 +41,7 @@ import { buildHistoricalRegressionExport, compareHistoricalRuns, compareRepeated
 import { computeGlobalAndCategoryRatings, isRatingSet, ratingOutcomesFromArenaSummaries, type ModelRating, type RatingRuleVersion, type RatingSet, type RatingUncertaintyMethod } from "./model-ratings";
 import { executeRobustnessVariants, generatePerturbations, isEffectivePerturbation, scoreRobustness, type PerturbationType, type RobustnessResult, type RobustnessVariantOutcome } from "./robustness-arena";
 import { compareRobustnessHistory, exportRobustnessHistoryComparison, type RobustnessHistoryComparison } from "./robustness-history";
-import { canReproRunWithLocalIdentity, compareReproLocalIdentity, decodeReproBenchmarkDocumentChunks, encodeReproBenchmarkDocumentChunks, exportReproBundle, importReproBundle, matchesReproSource, reproModelArtifactFromProfile, reproRunRequest, verifyReproBenchmarkSnapshot, MAX_REPRO_BUNDLE_BYTES, ReproBundleImportError, type ReproBundleDifference, type ReproIdentityDifference, type ReproRunRequest } from "./repro-bundle";
+import { canReproRunWithLocalIdentity, compareReproLocalIdentity, decodeReproBenchmarkDocumentChunks, exportReproBundle, importReproBundle, matchesReproSource, reproModelArtifactFromProfile, reproRunRequest, verifyReproBenchmarkSnapshot, MAX_REPRO_BUNDLE_BYTES, ReproBundleImportError, type ReproBundleDifference, type ReproBundleSafeExportDisclosure, type ReproIdentityDifference, type ReproRunRequest } from "./repro-bundle";
 import { AccessibleListbox } from "./accessible-listbox";
 import { formatLocaleDate, formatLocaleNumber, formatLocalePercent, formatMessage, translate } from "./i18n";
 import { createRunCancellationController } from "./run-cancellation";
@@ -193,6 +192,7 @@ export function RoadmapFeaturesView() {
   const [robustnessComparisonDownload, setRobustnessComparisonDownload] = useState<string | null>(null);
   const [bundle, setBundle] = useState("");
   const [bundleDownloadUrl, setBundleDownloadUrl] = useState<string | null>(null);
+  const [safeExportDisclosure, setSafeExportDisclosure] = useState<ReproBundleSafeExportDisclosure | null>(null);
   const bundleInput = useRef<HTMLInputElement>(null);
   const [importedBundle, setImportedBundle] = useState<ReproRunRequest | null>(null);
   const [legacyBundleUnverifiable, setLegacyBundleUnverifiable] = useState(false);
@@ -585,46 +585,23 @@ export function RoadmapFeaturesView() {
       return;
     }
     try {
-      const sourceVersion = await readBenchmarkVersion(source.benchmarkVersionId);
-      if (!sourceVersion) throw new Error(translate("The source benchmark version is unavailable locally."));
-      const validated = await validateBenchmarkDocument(sourceVersion.documentJson);
-      if (validated.versionId !== source.benchmarkVersionId
-        || validated.contentHash !== source.benchmarkContentHash
-        || sourceVersion.summary.versionId !== source.benchmarkVersionId
-        || sourceVersion.summary.contentHash !== source.benchmarkContentHash) {
-        throw new Error(translate("The source benchmark snapshot does not match its immutable evidence."));
-      }
-      const attemptId = typeof source.attempt.attemptId === "string" ? source.attempt.attemptId : null;
-      if (!attemptId) throw new Error(translate("The saved source attempt could not be identified."));
-      const response = await readAttemptResponse(source.runId, attemptId);
-      const profile = source.profileRevision;
-      const serialized = await exportReproBundle({
-        ...source,
-        ...(response ? { responseOutput: response } : {}),
-        reproductionSnapshot: {
-          schemaVersion: 1,
-          benchmark: {
-            versionId: sourceVersion.summary.versionId,
-            contentHash: sourceVersion.summary.contentHash,
-            documentJsonBase64Chunks: encodeReproBenchmarkDocumentChunks(sourceVersion.documentJson),
-          },
-          modelArtifact: reproModelArtifactFromProfile(profile),
-          executionControls: { seed: null, randomnessControl: "runtime_default_unseeded" },
-        },
-      } as unknown as Record<string, unknown>);
+      const serialized = await exportReproBundle(source as unknown as Record<string, unknown>);
+      const safePayload = JSON.parse(serialized) as { payload: { safeExportDisclosure?: ReproBundleSafeExportDisclosure } };
       setImportedBundle(null);
       setLegacyBundleUnverifiable(false);
       setBundleDifferences([]);
+      setSafeExportDisclosure(safePayload.payload.safeExportDisclosure ?? null);
       setBundle(serialized);
       setBundleDownloadUrl(URL.createObjectURL(new Blob([serialized], { type: "application/json" })));
       try {
         await saveRoadmapRecord({ recordId: `bundle-${source.runId}`, kind: "repro_bundle", payload: JSON.parse(serialized) as Record<string, unknown> });
-        setNotice(translate("Repro bundle generated. Review the prompt, saved response, profile, and host CPU/RAM evidence before sharing."));
+        setNotice(translate("Safe, non-exact Repro Bundle generated. See the reproduction gaps below."));
       } catch (error: unknown) {
-        setNotice(translate("Bundle file is ready, but its local history record could not be saved. Review the prompt, saved response, profile, and host CPU/RAM evidence before sharing."));
+        setNotice(translate("Safe, non-exact Repro Bundle file is ready, but its local history record could not be saved. See the reproduction gaps below."));
         setErrorDetail(error instanceof Error ? error.message : String(error));
       }
     } catch (error: unknown) {
+      setSafeExportDisclosure(null);
       setNotice(translate("The repro bundle could not be generated."));
       setErrorDetail(error instanceof Error ? error.message : String(error));
     }
@@ -636,6 +613,7 @@ export function RoadmapFeaturesView() {
     setImportedBundle(null);
     setLegacyBundleUnverifiable(false);
     setBundleDifferences([]);
+    setSafeExportDisclosure(null);
     setBundle("");
     setBundleDownloadUrl(null);
     if (file.size > MAX_REPRO_BUNDLE_BYTES) {
@@ -657,6 +635,7 @@ export function RoadmapFeaturesView() {
       setImportedBundle(runRequest);
       setLegacyBundleUnverifiable(isLegacySingleModel && runRequest === null);
       setBundleDifferences(imported.differences);
+      setSafeExportDisclosure(imported.safeExportDisclosure);
       setBundle(JSON.stringify(imported.payload, null, 2));
       const localVersion = runRequest && state.status === "ready" ? state.versions.find((item) => item.versionId === runRequest.benchmarkVersionId) : undefined;
       const localProfile = runRequest && state.status === "ready" ? state.profiles.find((item) => item.profileRevisionId === runRequest.profileRevisionId) : undefined;
@@ -672,7 +651,9 @@ export function RoadmapFeaturesView() {
       const sourceIsLocal = runRequest !== null && identity?.matches === true
         && singlePayloads.some((payload) => matchesReproSource(runRequest, payload as unknown as Record<string, unknown>));
       const statusMessage = !runRequest
-        ? isLegacySingleModel
+        ? imported.safeExportDisclosure
+          ? "Safe, non-exact reproduction imported. Missing inputs and omitted outputs are listed below; Re-run is disabled without a complete portable snapshot."
+          : isLegacySingleModel
           ? "This legacy single-model bundle has no complete portable snapshot; importing it is read-only and rerunning is disabled."
           : "Repro bundle integrity verified, but it does not contain a supported single-model run request."
         : runRequest.executionControls.seed !== null
@@ -1211,7 +1192,7 @@ export function RoadmapFeaturesView() {
 
       <section className="panel" aria-labelledby="repro-bundle-heading">
         <div className="section-heading compact-heading"><div><p className="eyebrow">{translate("Repro Bundle")}</p><h3 id="repro-bundle-heading">{translate("Repro Bundle")}</h3></div></div>
-        <p className="field-help">{translate("Credential fields are filtered, but the bundle can contain profile prompts, saved response text, and host CPU/RAM evidence. Review the complete bundle before sharing; response text and prompts may contain private information, and the checksum does not identify the creator.")}</p>
+        <p className="field-help">{translate("Default exports are safe, non-exact reproductions. Private prompts, response text, benchmark documents, and raw host telemetry are omitted; see the exact reproduction gaps below. Import does not restore omitted values.")}</p>
         <p className="field-help">{translate("SHA-256 detects changes but does not authenticate the bundle source.")}</p>
         <p className="field-help">{translate("Re-run checks the current Ollama model digest at the saved loopback endpoint before and after generation. Providers without a current model digest remain read-only.")}</p>
         <p className="field-help">{translate("After generation, Re-run also confirms that Ollama reports the matching digest for the loaded model. These checks are best-effort and do not atomically pin a digest to the generation request.")}</p>
@@ -1222,6 +1203,11 @@ export function RoadmapFeaturesView() {
           <input ref={bundleInput} type="file" accept="application/json,.json" hidden aria-label={translate("Import bundle")} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void importBundle(file); }} />
         <button className="secondary-button" type="button" onClick={() => void rerunImportedBundle()} disabled={busy || !importedBundle || state.status !== "ready" || !importedRerunReady}>{translate("Re-run from local records")}</button>
         </div>
+        {safeExportDisclosure && <div className="field-help" role="status">
+          <p>{translate("Safe, non-exact reproduction. Private content is omitted, so the bundle is not byte-exact.")}</p>
+          {safeExportDisclosure.missingReproductionInputs.length > 0 && <><p>{translate("Missing reproduction inputs")}</p><ul>{safeExportDisclosure.missingReproductionInputs.map((field) => <li key={`missing:${field}`}><code>{field}</code></li>)}</ul></>}
+          {safeExportDisclosure.omittedFields.length > 0 && <><p>{translate("Omitted private fields")}</p><ul>{safeExportDisclosure.omittedFields.map((field) => <li key={`omitted:${field}`}><code>{field}</code></li>)}</ul></>}
+        </div>}
         {legacyBundleUnverifiable && <p className="field-help" role="status">{translate("This legacy single-model bundle has no complete portable snapshot; importing it is read-only and rerunning is disabled.")}</p>}
         {importedBundle && importedLocalIdentity?.matches === false && !importedRerunReady && <div className="field-help" role="status"><p>{translate("The imported benchmark/profile identity is unavailable locally or differs from local records; rerunning is disabled.")}</p><ul>{importedLocalIdentity.differences.map((difference) => <li key={difference}>{reproIdentityDifferenceLabel(difference)}</li>)}</ul></div>}
         {importedBundle && importedLocalIdentity?.matches === true && importedRuntimeSupportsLiveIdentity && <p className="field-help" role="status">{translate(importedSourceVerified ? "Imported benchmark and saved profile match local records. The source run is also stored locally; the current Ollama model digest is checked before and after Re-run." : "Imported benchmark and saved profile match local records, but the source run is not stored locally; its ID remains an unverified external reference. The current Ollama model digest is checked before and after Re-run.")}</p>}
