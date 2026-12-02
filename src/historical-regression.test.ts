@@ -19,11 +19,25 @@ const repeatedPayload = (runId: string, model: string, wallClockMs: number, pass
       ...base.performance,
       metrics: {
         ...base.performance.metrics,
-        wallClockMs: { ...base.performance.metrics.wallClockMs, value: wallClockMs },
+        wallClockMs: { ...base.performance.metrics.wallClockMs, value: wallClockMs, state: "observed", confidence: "high" },
       },
     },
   };
 };
+
+const withWallClockMetadata = (
+  sample: SingleModelBenchmarkPayload,
+  metadata: Partial<SingleModelBenchmarkPayload["performance"]["metrics"]["wallClockMs"]>,
+): SingleModelBenchmarkPayload => ({
+  ...sample,
+  performance: {
+    ...sample.performance,
+    metrics: {
+      ...sample.performance.metrics,
+      wallClockMs: { ...sample.performance.metrics.wallClockMs, ...metadata },
+    },
+  },
+});
 
 describe("historical regression comparison", () => {
   it("reports changed model conditions and quality status", () => {
@@ -160,6 +174,17 @@ describe("repeated historical regression inference", () => {
     expect(baseline.map((sample) => sample.runId)).toEqual(originalRunIds);
   });
 
+  it("counts a valid source-backed runtime wall-clock observation", () => {
+    const result = compareRepeatedHistoricalRuns(
+      [98, 100, 102, 99, 101].map((value, index) => repeatedPayload(`valid-base-${index}`, "alpha", value)),
+      [48, 50, 52, 49, 51].map((value, index) => repeatedPayload(`valid-candidate-${index}`, "beta", value)),
+    );
+    const wallClock = result.metrics.find((metric) => metric.metric === "wallClockMs");
+
+    expect(result.compatibility.compatible).toBe(true);
+    expect(wallClock).toMatchObject({ status: "improved", baselineSampleCount: 5, candidateSampleCount: 5, baselineMean: 100, candidateMean: 50 });
+  });
+
   it("applies the seven-metric Bonferroni correction to Welch intervals", () => {
     const result = compare([0, 10, 20, 30, 40], [25, 35, 45, 55, 65]);
     const wallClock = result.metrics.find((metric) => metric.metric === "wallClockMs");
@@ -233,6 +258,59 @@ describe("repeated historical regression inference", () => {
 
     expect(result.compatibility.compatible).toBe(false);
     expect(result.compatibility.incompatibilityReasons).toContain("sample runIds are duplicated");
-    expect(result.metrics.find((metric) => metric.metric === "wallClockMs")?.status).toBe("insufficient_data");
+    expect(result.metrics.find((metric) => metric.metric === "wallClockMs")).toMatchObject({
+      status: "insufficient_data",
+      baselineSampleCount: 4,
+      candidateSampleCount: 4,
+    });
+  });
+
+  it("excludes samples with missing source-run identities from metric counts", () => {
+    const baseline = Array.from({ length: 5 }, (_, index) => repeatedPayload(`missing-id-base-${index}`, "alpha", 100 + index));
+    const candidate = Array.from({ length: 5 }, (_, index) => repeatedPayload(`missing-id-candidate-${index}`, "beta", 50 + index));
+    baseline[0] = { ...baseline[0], runId: " \t " };
+    const result = compareRepeatedHistoricalRuns(baseline, candidate);
+
+    expect(result.compatibility.compatible).toBe(false);
+    expect(result.compatibility.incompatibilityReasons).toContain("a sample has no runId");
+    expect(result.metrics.find((metric) => metric.metric === "wallClockMs")).toMatchObject({
+      status: "insufficient_data",
+      baselineSampleCount: 4,
+      candidateSampleCount: 5,
+    });
+  });
+
+  it.each([
+    ["absent provenance", { source: "" }],
+    ["invalid state", { state: "unavailable" }],
+    ["unknown provenance", { source: "unsupported.metric.source" }],
+    ["invalid sampling method", { samplingMethod: "derived" }],
+    ["unexpected sampling interval", { samplingIntervalMs: 1 }],
+  ] as const)("excludes a wall-clock value with %s metadata", (_label, metadata) => {
+    const baseline = Array.from({ length: 5 }, (_, index) => repeatedPayload(`invalid-metadata-base-${index}`, "alpha", 100 + index));
+    const candidate = Array.from({ length: 5 }, (_, index) => repeatedPayload(`invalid-metadata-candidate-${index}`, "beta", 50 + index));
+    baseline[0] = withWallClockMetadata(baseline[0], metadata);
+    const result = compareRepeatedHistoricalRuns(baseline, candidate);
+
+    expect(result.compatibility.compatible).toBe(true);
+    expect(result.metrics.find((metric) => metric.metric === "wallClockMs")).toMatchObject({
+      status: "insufficient_data",
+      baselineSampleCount: 4,
+      candidateSampleCount: 5,
+    });
+  });
+
+  it("excludes wall-clock observations with an incompatible unit", () => {
+    const baseline = Array.from({ length: 5 }, (_, index) => repeatedPayload(`unit-base-${index}`, "alpha", 100 + index));
+    const candidate = Array.from({ length: 5 }, (_, index) => repeatedPayload(`unit-candidate-${index}`, "beta", 50 + index));
+    baseline[0] = withWallClockMetadata(baseline[0], { unit: "seconds" });
+    const result = compareRepeatedHistoricalRuns(baseline, candidate);
+
+    expect(result.compatibility.compatible).toBe(true);
+    expect(result.metrics.find((metric) => metric.metric === "wallClockMs")).toMatchObject({
+      status: "insufficient_data",
+      baselineSampleCount: 4,
+      candidateSampleCount: 5,
+    });
   });
 });

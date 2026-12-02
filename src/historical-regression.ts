@@ -204,6 +204,44 @@ export function buildHistoricalRegressionExport(
 const MIN_REPEATED_SAMPLES = 5;
 const REPEATED_METRICS = ["quality", "wallClockMs", "generationTokensPerSecond", "ttftMs", "thinkingTimeMs", "vramPeakBytes", "ramPeakBytes"] as const;
 type RepeatedMetricName = typeof REPEATED_METRICS[number];
+type SourceMetricEvidence = SingleModelBenchmarkPayload["performance"]["metrics"]["wallClockMs"];
+type RepeatedMetricEvidenceContract = {
+  unit: string;
+  sources: readonly string[];
+  state: SourceMetricEvidence["state"];
+  samplingMethod: SourceMetricEvidence["samplingMethod"];
+  scope: SourceMetricEvidence["scope"];
+  method: SourceMetricEvidence["method"];
+  minimumSampleCount?: number;
+  minimumIntervalCount?: number;
+};
+const REPEATED_METRIC_EVIDENCE: Record<Exclude<RepeatedMetricName, "quality">, RepeatedMetricEvidenceContract> = {
+  wallClockMs: {
+    unit: "ms", sources: ["runtime.responseSummary.timing.totalDurationNs"], state: "observed", samplingMethod: "runtime", scope: null, method: null,
+  },
+  generationTokensPerSecond: {
+    unit: "tokens/s", sources: ["derived(completionTokens/generationTimeMs)"], state: "estimated", samplingMethod: "derived", scope: null, method: null,
+  },
+  ttftMs: {
+    unit: "ms", sources: ["runtime.responseSummary.timing.ttftDurationNs"], state: "observed", samplingMethod: "runtime", scope: null, method: null,
+  },
+  thinkingTimeMs: {
+    unit: "ms", sources: ["runtime.reasoning.thinkingTime"], state: "unavailable", samplingMethod: "unavailable", scope: null, method: null,
+  },
+  vramPeakBytes: {
+    unit: "bytes", sources: ["os.gpu.vram.peak"], state: "unavailable", samplingMethod: "unavailable", scope: null, method: null,
+  },
+  ramPeakBytes: {
+    unit: "bytes",
+    sources: ["host.linux.procfs./proc/meminfo:MemTotal-MemAvailable", "host.windows.kernel32.GlobalMemoryStatusEx"],
+    state: "observed",
+    samplingMethod: "os_sample",
+    scope: "host",
+    method: "sampled_host_physical_used_peak",
+    minimumSampleCount: 2,
+    minimumIntervalCount: 1,
+  },
+};
 type RepeatedConditions = { controls: Record<string, unknown>; profile: unknown };
 
 const FAMILYWISE_CONFIDENCE_LEVEL = 0.95;
@@ -273,14 +311,40 @@ function repeatedConditions(sample: SingleModelBenchmarkPayload): RepeatedCondit
   return stableJson(controls) === null || stableJson(comparableProfileValue) === null ? null : { controls, profile: comparableProfileValue };
 }
 
+function repeatedMetricValue(name: Exclude<RepeatedMetricName, "quality">, evidence: unknown): number | null {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return null;
+  const metric = evidence as Record<string, unknown>;
+  const contract = REPEATED_METRIC_EVIDENCE[name];
+  if (contract.state === "unavailable"
+    || metric.state !== contract.state
+    || metric.unit !== contract.unit
+    || typeof metric.source !== "string"
+    || !contract.sources.includes(metric.source)
+    || metric.samplingMethod !== contract.samplingMethod
+    || metric.scope !== contract.scope
+    || metric.method !== contract.method) return null;
+
+  if (contract.samplingMethod === "os_sample") {
+    const sampleCount = metric.sampleCount;
+    const intervalCount = metric.intervalCount;
+    const samplingIntervalMs = metric.samplingIntervalMs;
+    if (typeof sampleCount !== "number" || !Number.isSafeInteger(sampleCount) || sampleCount < (contract.minimumSampleCount ?? 1)
+      || typeof intervalCount !== "number" || !Number.isSafeInteger(intervalCount) || intervalCount < (contract.minimumIntervalCount ?? 1)
+      || (samplingIntervalMs !== null && (typeof samplingIntervalMs !== "number" || !Number.isFinite(samplingIntervalMs) || samplingIntervalMs < 0))
+      || (metric.samplesTruncated !== null && typeof metric.samplesTruncated !== "boolean")) return null;
+  } else if (metric.samplingIntervalMs !== null || metric.sampleCount !== null || metric.intervalCount !== null || metric.samplesTruncated !== null) {
+    return null;
+  }
+
+  const value = metric.value;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 function repeatedValues(sample: SingleModelBenchmarkPayload): Record<RepeatedMetricName, number | null> {
   const raw = sample?.performance?.metrics && typeof sample.performance.metrics === "object"
-    ? sample.performance.metrics as Record<string, { value?: unknown }>
+    ? sample.performance.metrics as Record<string, unknown>
     : {};
-  const nonnegative = (name: string): number | null => {
-    const value = raw[name]?.value;
-    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-  };
+  const nonnegative = (name: Exclude<RepeatedMetricName, "quality">): number | null => repeatedMetricValue(name, raw[name]);
   const passed = sample?.objective?.passed;
   return {
     quality: typeof passed === "boolean" ? passed ? 1 : 0 : null,
@@ -418,9 +482,15 @@ export function compareRepeatedHistoricalRuns(
   };
   const leftConditions = inspectGroup(baseline, "baseline");
   const rightConditions = inspectGroup(candidate, "candidate");
-  const allIds = [...baselineIds, ...candidateIds];
-  if (allIds.some((id) => typeof id !== "string" || !id.trim())) failures.push("a sample has no runId");
-  if (new Set(allIds).size !== allIds.length) failures.push("sample runIds are duplicated");
+  const allIds = [...baselineIds, ...candidateIds].map((id) => id.trim());
+  if (allIds.some((id) => !id)) failures.push("a sample has no runId");
+  const identifiedIds = allIds.filter(Boolean);
+  if (new Set(identifiedIds).size !== identifiedIds.length) failures.push("sample runIds are duplicated");
+  const idCounts = new Map<string, number>();
+  for (const id of identifiedIds) idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+  const identityIsValid = (id: string): boolean => id.trim().length > 0 && idCounts.get(id.trim()) === 1;
+  const baselineIdentityIsValid = baselineIds.map(identityIsValid);
+  const candidateIdentityIsValid = candidateIds.map(identityIsValid);
 
   const fixedDimensions = leftConditions && rightConditions ? Object.keys(leftConditions.controls) : [];
   const changedFixedDimensions = fixedDimensions.filter((dimension) => {
@@ -449,8 +519,8 @@ export function compareRepeatedHistoricalRuns(
   ];
   const compatible = failures.length === 0;
   const metrics = REPEATED_METRICS.map((name) => {
-    const left = baseline.map((sample) => repeatedValues(sample)[name]).filter((value): value is number => value !== null);
-    const right = candidate.map((sample) => repeatedValues(sample)[name]).filter((value): value is number => value !== null);
+    const left = baseline.map((sample, index) => baselineIdentityIsValid[index] ? repeatedValues(sample)[name] : null).filter((value): value is number => value !== null);
+    const right = candidate.map((sample, index) => candidateIdentityIsValid[index] ? repeatedValues(sample)[name] : null).filter((value): value is number => value !== null);
     return analyzeRepeatedMetric(name, left, right, compatible);
   });
 
