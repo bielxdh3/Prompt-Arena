@@ -29,6 +29,20 @@ describe("performance lab evidence", () => {
     expect(performanceEvidenceFromExecution(execution).metrics.promptTokensPerSecond.state).toBe("unavailable");
   });
 
+  it("does not derive decode throughput without positive decode duration and completion tokens", () => {
+    const missingDuration = performanceEvidenceFromExecution({ attempt: { responseSummary: { usage: { completionTokens: 8 } } } } as never);
+    expect(missingDuration.metrics.generationTimeMs).toMatchObject({ value: null, state: "unavailable" });
+    expect(missingDuration.metrics.generationTokensPerSecond).toMatchObject({ value: null, state: "unavailable" });
+
+    const zeroDuration = performanceEvidenceFromExecution({ attempt: { responseSummary: { usage: { completionTokens: 8 }, timing: { evalDurationNs: 0 } } } } as never);
+    expect(zeroDuration.metrics.generationTimeMs.value).toBe(0);
+    expect(zeroDuration.metrics.generationTokensPerSecond).toMatchObject({ value: null, state: "unavailable" });
+
+    const missingCompletionTokens = performanceEvidenceFromExecution({ attempt: { responseSummary: { usage: {}, timing: { evalDurationNs: 1_500_000_000 } } } } as never);
+    expect(missingCompletionTokens.metrics.completionTokens).toMatchObject({ value: null, state: "unavailable" });
+    expect(missingCompletionTokens.metrics.generationTokensPerSecond).toMatchObject({ value: null, state: "unavailable" });
+  });
+
   it("maps sampled host CPU and RAM evidence with source and interval, leaving unsupported metrics unavailable", () => {
     const executionData = {
       attempt: {
