@@ -1,4 +1,4 @@
-import type { ArenaSummaryRecord } from "./bridge";
+import type { ArenaSummaryRecord, RoadmapRecord } from "./bridge";
 import type { SingleModelBenchmarkPayload } from "./single-model-benchmark";
 
 export type RegressionMetric = { metric: string; baseline: number | null; candidate: number | null; absoluteDelta: number | null; percentDelta: number | null; uncertainty: number | null; evidence: "directional_only" | "uncertainty_aware" | "insufficient_data"; status: "improved" | "regressed" | "tie" | "insufficient_data" };
@@ -169,6 +169,7 @@ export function compareHistoricalRuns(baseline: HistoricalSource, candidate: His
 export function buildHistoricalRegressionExport(
   comparison: HistoricalRegression | RepeatedRunHistoricalRegression,
   sources: readonly HistoricalSource[],
+  localRecords: readonly RoadmapRecord[] = [],
 ): Record<string, unknown> | null {
   const references = comparison.kind === "historical_regression"
     ? [
@@ -184,11 +185,23 @@ export function buildHistoricalRegressionExport(
       ? "runId" in candidate && candidate.runId === reference.sourceId
       : "arenaId" in candidate && candidate.arenaId === reference.sourceId);
     if (!source) return null;
-    const contentHash = "runId" in source ? source.benchmarkContentHash : source.contentHash;
-    if (!/^[a-f0-9]{64}$/iu.test(contentHash)) return null;
+
+    const linkedReferences = comparison.sourceReferences;
+    const matchingReferences = Array.isArray(linkedReferences)
+      ? linkedReferences.filter((item) => item.sourceKind === reference.sourceKind && item.sourceId === reference.sourceId)
+      : [];
+    if (linkedReferences !== undefined && matchingReferences.length !== 1) return null;
+    const linkedReference = matchingReferences[0];
+    const localRecord = reference.sourceKind === "single_model_benchmark"
+      ? localRecords.find((record) => record.kind === "single_model_benchmark" && record.payload.runId === reference.sourceId)
+      : undefined;
+    const authoritativeHash = "runId" in source ? localRecord?.contentHash : source.contentHash;
+    if (linkedReference && authoritativeHash && linkedReference.contentHash.toLowerCase() !== authoritativeHash.toLowerCase()) return null;
+    const contentHash = linkedReference?.contentHash ?? authoritativeHash ?? null;
+    if (contentHash !== null && !/^[a-f0-9]{64}$/iu.test(contentHash)) return null;
     return {
       ...reference,
-      contentHash: contentHash.toLowerCase(),
+      contentHash: contentHash?.toLowerCase() ?? null,
       ...( "arenaId" in source ? { runIds: source.evidence.map((sample) => sample.runId) } : {}),
     };
   });

@@ -864,7 +864,7 @@ export function RoadmapFeaturesView() {
   }
 
   function exportRegressionComparison(comparison: HistoricalRegression | RepeatedRunHistoricalRegression) {
-    const exported = buildHistoricalRegressionExport(comparison, [...singlePayloads, ...comparableArenaSummaries]);
+    const exported = buildHistoricalRegressionExport(comparison, [...singlePayloads, ...comparableArenaSummaries], state.status === "ready" ? state.records : []);
     if (!exported) {
       setNotice(translate("The comparison export is missing a verifiable source record."));
       return;
@@ -872,7 +872,7 @@ export function RoadmapFeaturesView() {
     const serialized = JSON.stringify(exported, null, 2);
     if (comparisonDownload) URL.revokeObjectURL(comparisonDownload.url);
     setComparisonDownload({ url: URL.createObjectURL(new Blob([serialized], { type: "application/json" })), fileName: `prompt-arena-regression-${comparison.createdAt.slice(0, 10)}.json` });
-    setNotice(translate("The derived comparison export includes source IDs and content hashes."));
+    setNotice(translate("The derived comparison export includes source IDs and available content hashes."));
   }
 
   function compareSavedRobustnessResults() {

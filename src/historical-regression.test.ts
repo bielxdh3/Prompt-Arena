@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildHistoricalRegressionExport, compareHistoricalRuns, compareRepeatedHistoricalRuns, REPEATED_METRIC_CONFIDENCE_LEVEL } from "./historical-regression";
 import { performanceEvidenceFromExecution } from "./performance-lab";
 import type { SingleModelBenchmarkPayload } from "./single-model-benchmark";
-import type { ArenaSummaryRecord } from "./bridge";
+import type { ArenaSummaryRecord, RoadmapRecord } from "./bridge";
 
 const payload = (model: string, passed: boolean): SingleModelBenchmarkPayload => ({
   schemaVersion: 2, kind: "single_model_benchmark", runId: model, benchmarkVersionId: "logic@1", benchmarkContentHash: "a".repeat(64), taskId: "logic", caseId: "case-1",
@@ -24,6 +24,16 @@ const repeatedPayload = (runId: string, model: string, wallClockMs: number, pass
     },
   };
 };
+
+function singleRecord(runId: string, contentHash: string): RoadmapRecord {
+  return {
+    recordId: `record-${runId}`,
+    kind: "single_model_benchmark",
+    payload: { runId },
+    contentHash,
+    createdAt: "2026-09-12T00:00:00Z",
+  };
+}
 
 const withWallClockMetadata = (
   sample: SingleModelBenchmarkPayload,
@@ -77,15 +87,73 @@ describe("historical regression comparison", () => {
     };
     const single = repeatedPayload("single-1", "alpha", 95);
     const comparison = compareHistoricalRuns(arena, single, "2026-09-12T00:00:01Z");
-    const exported = buildHistoricalRegressionExport(comparison, [arena, single]);
+    const singleRecordHash = "c".repeat(64);
+    const exported = buildHistoricalRegressionExport(comparison, [arena, single], [singleRecord(single.runId, singleRecordHash)]);
 
     expect(comparison.baselineSourceKind).toBe("arena_summary");
     expect(comparison.candidateSourceKind).toBe("single_model_benchmark");
     expect(exported).toMatchObject({ kind: "historical_regression_export", sources: [
       { role: "baseline", sourceId: "arena-1", contentHash: "b".repeat(64), runIds: ["run-1"] },
-      { role: "candidate", sourceId: "single-1", contentHash: "a".repeat(64) },
+      { role: "candidate", sourceId: "single-1", contentHash: singleRecordHash },
     ] });
     expect(buildHistoricalRegressionExport(comparison, [single])).toBeNull();
+  });
+
+  it("exports distinct immutable record hashes for single runs sharing one benchmark", () => {
+    const baseline = repeatedPayload("run-base", "alpha", 100);
+    const candidate = repeatedPayload("run-candidate", "beta", 90);
+    const baselineHash = "b".repeat(64);
+    const candidateHash = "c".repeat(64);
+    const records = [singleRecord(baseline.runId, baselineHash), singleRecord(candidate.runId, candidateHash)];
+    const comparison = {
+      ...compareHistoricalRuns(baseline, candidate),
+      sourceReferences: [
+        { sourceKind: "single_model_benchmark" as const, sourceId: baseline.runId, contentHash: baselineHash },
+        { sourceKind: "single_model_benchmark" as const, sourceId: candidate.runId, contentHash: candidateHash },
+      ],
+    };
+
+    expect(baseline.benchmarkContentHash).toBe(candidate.benchmarkContentHash);
+    expect(buildHistoricalRegressionExport(comparison, [baseline, candidate], records)?.sources).toEqual([
+      { role: "baseline", sourceId: baseline.runId, sourceKind: "single_model_benchmark", contentHash: baselineHash },
+      { role: "candidate", sourceId: candidate.runId, sourceKind: "single_model_benchmark", contentHash: candidateHash },
+    ]);
+    expect(records.map((record) => record.contentHash)).toEqual([baselineHash, candidateHash]);
+  });
+
+  it("exports repeated-run hashes from references and local records without mutating them", () => {
+    const samples = [
+      ...Array.from({ length: 5 }, (_, index) => repeatedPayload(`base-${index}`, "alpha", 100 + index)),
+      ...Array.from({ length: 5 }, (_, index) => repeatedPayload(`candidate-${index}`, "beta", 50 + index)),
+    ].map((sample) => ({ ...sample, benchmarkContentHash: "f".repeat(64) }));
+    const recordHashes = Array.from({ length: 10 }, (_, index) => (index + 1).toString(16).repeat(64));
+    const records = samples.map((sample, index) => singleRecord(sample.runId, recordHashes[index]));
+    const sourceReferences = samples.map((sample, index) => ({
+      sourceKind: "single_model_benchmark" as const,
+      sourceId: sample.runId,
+      contentHash: recordHashes[index],
+    }));
+    const comparison = { ...compareRepeatedHistoricalRuns(samples.slice(0, 5), samples.slice(5)), sourceReferences };
+
+    const exported = buildHistoricalRegressionExport(comparison, samples, records);
+
+    expect((exported?.sources as Array<{ contentHash: string }>).map((source) => source.contentHash)).toEqual(recordHashes);
+    expect(samples.every((sample) => sample.benchmarkContentHash === "f".repeat(64))).toBe(true);
+    expect(records.map((record) => record.contentHash)).toEqual(recordHashes);
+  });
+
+  it("resolves legacy hashes from local records and represents missing hashes as unavailable", () => {
+    const baseline = repeatedPayload("legacy-base", "alpha", 100);
+    const candidate = repeatedPayload("legacy-candidate", "beta", 90);
+    const comparison = compareHistoricalRuns(baseline, candidate);
+    const baselineHash = "b".repeat(64);
+    const records = [singleRecord(baseline.runId, baselineHash)];
+    const exported = buildHistoricalRegressionExport(comparison, [baseline, candidate], records);
+
+    expect(exported?.sources).toEqual([
+      { role: "baseline", sourceId: baseline.runId, sourceKind: "single_model_benchmark", contentHash: baselineHash },
+      { role: "candidate", sourceId: candidate.runId, sourceKind: "single_model_benchmark", contentHash: null },
+    ]);
   });
 
   it("compares whole-Arena metrics independently of competitor and evidence order", () => {
