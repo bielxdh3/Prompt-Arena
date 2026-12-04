@@ -122,10 +122,12 @@ model paths, download files, or send telemetry.
   not guessed: they remain null with unavailable status/confidence when feature detection is absent. That baseline
   snapshot is read-only and ephemeral. Separately, the one-shot generation executor records host-wide CPU and physical-RAM
   samples during each generation window in the local attempt evidence; Performance Lab projects those values into local
-  performance evidence. They are not attributed to the model process and are not sent to a Prompt Arena service. Because
-  the explicit Repro Bundle export includes the attempt evidence and, when available, the saved response artifact, a
-  bundle may contain these host metrics, prompt/profile data, and response text. The UI warns that this text may be
-  private; review the full bundle before sharing it.
+  performance evidence. They are not attributed to the model process and are not sent to a Prompt Arena service. The
+  default Repro Bundle export recursively omits known private content fields, including profile prompts, saved response
+  text, benchmark snapshots, and raw host telemetry samples, then computes its integrity envelope over the sanitized
+  payload. It reports the exact omitted field paths and missing reproduction inputs and labels the artifact safe and
+  non-exact; import does not restore omitted values. Older bundles remain importable as authored and may contain private
+  content. The checksum does not authenticate the creator.
 - Cancellation is scoped to an active Arena run ID. If cancellation wins before the app receives the worker's terminal
   response, Tauri stops only the app-owned worker and asks a fresh one-shot worker to persist a typed cancelled outcome.
   A terminal response already received by the app is preserved. After its terminal outcome is assembled, cancellation
@@ -181,9 +183,10 @@ model paths, download files, or send telemetry.
   text; the UI warns users to review these files before sharing. Repeated regression intervals apply a Bonferroni family-wise correction across seven metrics. Bradley–Terry
   outcomes are clustered by immutable Arena summary hash when present; source-cluster counts do not establish statistical
   independence, and new rating snapshots carry their contributing Arena summary IDs and content hashes. Repro Bundle
-  v3 preserves exact Rust-canonical benchmark UTF-8 bytes in bounded base64 chunks, so JavaScript number formatting
-  cannot invalidate hashes. Its final serialized envelope is capped at 8 MiB including integrity metadata, matching the
-  import bound. It compares the full registered profile and available model digest, then reads the current Ollama digest
+  v3 safe exports omit the full benchmark snapshot instead of carrying Rust-canonical benchmark UTF-8 bytes in base64
+  chunks. They disclose the missing reproduction input and cannot be rerun as portable snapshots. The final serialized
+  envelope is capped at 8 MiB including integrity metadata, matching the import bound. Legacy bundles with snapshots
+  remain importable. The importer compares the full registered profile and available model digest, then reads the current Ollama digest
   and runtime version from the profile's saved loopback endpoint before and after an explicit Re-run. After generation it
   also requires `/api/ps` to report exactly one loaded model with a digest matching the current tag. These checks do not
   write catalog rows; changed or mismatched digests block the reproduced-run record. They are best-effort and do not
@@ -192,8 +195,8 @@ model paths, download files, or send telemetry.
   which weight bytes a runtime actually loaded; unavailable source runtime-version evidence remains disclosed. A missing
   local benchmark is reconstructed only on an explicit Re-run action after local validation and reread. Legacy v1/v2 envelopes preserve payloads during
   integrity-checked read-only migration; v1 single-model evidence without identity proof remains read-only. Unsupported
-  seeds and missing model identity block rerun; runtime-version unavailability is surfaced as a difference. Bundles may
-  contain private prompt text, and a self-computed SHA-256 detects changes but does not authenticate the source. These
+  seeds and missing model identity block rerun; runtime-version unavailability is surfaced as a difference. Legacy bundles
+  may contain private prompt text, and a self-computed SHA-256 detects changes but does not authenticate the source. These
   partial features still do not implement an official global ranking, tournament policy, or AI judging.
 - Roadmap-record writes bind `single_model_benchmark` payloads to the exact persisted run, attempt, profile revision,
   benchmark version, task/case, objective, and performance evidence; `performance_lab` must match that benchmark's

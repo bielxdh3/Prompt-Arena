@@ -73,7 +73,7 @@ The tests exercise the local SQLite service and immutable artifact writer using 
 one-shot orchestration contract including response-summary and objective-verification replay/conflict/bounds, the Phase 05
 draft boundary, the Phase 06 profile/discovery slice, the bounded model-library hardware baseline/recommendation helper,
 the bounded Arena helper and objective RunPlan contract, the bounded single-run comparability diagnostic, the blind
-evaluation artifact/presentation/lock boundary, Repro Bundle exact-byte/size and migration checks, the read-only live
+evaluation artifact/presentation/lock boundary, Repro Bundle privacy, integrity, size, and migration checks, the read-only live
 Ollama identity and loaded-model digest probe, the official source-pack catalog, the read-only results helpers, the
 bounded local appearance normalizer, and the normalized
   runtime/Ollama adapter through a local mock server, plus external-provider catalog/cost logic and mock-backed credential,

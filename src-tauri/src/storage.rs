@@ -24,6 +24,7 @@ use crate::domain::{
 use crate::external_providers::{
     validate_external_generation_evidence, ExternalGenerationEvidencePayload,
 };
+use crate::hardware::MAX_HOST_TELEMETRY_SAMPLES;
 use crate::orchestration::MAX_OBJECTIVE_EXPECTATION_BYTES;
 use crate::runtime::{GenerationResponse, MAX_CONTEXT_WINDOW_TOKENS, MAX_OUTPUT_TOKENS};
 
@@ -4282,16 +4283,39 @@ fn validate_bounded_text(value: &str, max_bytes: usize) -> Result<(), StorageErr
 }
 
 fn validate_bounded_json(value: &Value, depth: usize) -> Result<(), StorageError> {
+    validate_bounded_json_at_path(value, depth, &mut Vec::new())
+}
+
+fn bounded_json_array_limit(path: &[&str]) -> usize {
+    if matches!(
+        path,
+        ["attempt", "hostHardwareTelemetry", "rawSamples"]
+            | ["payload", "attempt", "hostHardwareTelemetry", "rawSamples"]
+    ) {
+        MAX_HOST_TELEMETRY_SAMPLES
+    } else {
+        MAX_BOUNDED_JSON_ENTRIES
+    }
+}
+
+fn validate_bounded_json_at_path<'a>(
+    value: &'a Value,
+    depth: usize,
+    path: &mut Vec<&'a str>,
+) -> Result<(), StorageError> {
     if depth > MAX_BOUNDED_JSON_DEPTH {
         return Err(StorageError::MetadataTooLarge);
     }
     match value {
         Value::Array(values) => {
-            if values.len() > MAX_BOUNDED_JSON_ENTRIES {
+            if values.len() > bounded_json_array_limit(path) {
                 return Err(StorageError::MetadataTooLarge);
             }
             for child in values {
-                validate_bounded_json(child, depth + 1)?;
+                path.push("[]");
+                let result = validate_bounded_json_at_path(child, depth + 1, path);
+                path.pop();
+                result?;
             }
         }
         Value::Object(map) => {
@@ -4302,7 +4326,10 @@ fn validate_bounded_json(value: &Value, depth: usize) -> Result<(), StorageError
                 if key.is_empty() || key.len() > 512 || key.contains('\0') {
                     return Err(StorageError::InvalidRecordId);
                 }
-                validate_bounded_json(child, depth + 1)?;
+                path.push(key);
+                let result = validate_bounded_json_at_path(child, depth + 1, path);
+                path.pop();
+                result?;
             }
         }
         Value::String(text) if text.len() > MAX_OBJECTIVE_EXPECTATION_BYTES => {
@@ -6678,6 +6705,98 @@ mod tests {
         );
         drop(connection);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repro_bundle_retains_supported_host_sample_counts_on_save_and_reload() {
+        let root = temporary_root();
+        let service = StorageService::open(&root).expect("storage opens");
+        for sample_count in [4_096_u64, 4_097, 8_192] {
+            let raw_samples = (0..sample_count)
+                .map(|index| json!([index, "1000", "900", 2_048 + index]))
+                .collect::<Vec<_>>();
+            let record_id = format!("bundle-host-telemetry-{sample_count}");
+            let request = RoadmapRecordRequest {
+                record_id: record_id.clone(),
+                kind: "repro_bundle".to_owned(),
+                payload: json!({
+                    "schemaVersion": 3,
+                    "kind": "prompt_arena_repro_bundle",
+                    "payload": {
+                        "attempt": {
+                            "hostHardwareTelemetry": {
+                                "scope": "host",
+                                "rawSamples": raw_samples,
+                                "samplesTruncated": false,
+                                "cpuUtilizationPercent": { "sampleCount": sample_count }
+                            }
+                        }
+                    }
+                }),
+            };
+
+            let (saved, outcome) = service
+                .save_roadmap_record(&request, "100")
+                .expect("bundle with supported telemetry sample count saves");
+            let reloaded = service
+                .get_roadmap_record(&record_id)
+                .expect("bundle reloads")
+                .expect("bundle exists");
+
+            assert_eq!(outcome, SaveOutcome::Saved);
+            for record in [saved, reloaded] {
+                let telemetry = &record.payload["payload"]["attempt"]["hostHardwareTelemetry"];
+                assert_eq!(
+                    telemetry["rawSamples"].as_array().unwrap().len(),
+                    sample_count as usize
+                );
+                assert_eq!(
+                    telemetry["rawSamples"][sample_count as usize - 1],
+                    json!([sample_count - 1, "1000", "900", 2_047 + sample_count])
+                );
+                assert_eq!(
+                    telemetry["cpuUtilizationPercent"]["sampleCount"],
+                    sample_count
+                );
+                assert_eq!(telemetry["samplesTruncated"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn host_sample_cap_does_not_apply_to_arrays_nested_inside_a_sample() {
+        let nested_values = (0..super::MAX_BOUNDED_JSON_ENTRIES + 1)
+            .map(|value| json!(value))
+            .collect::<Vec<_>>();
+        let value = json!({
+            "attempt": {
+                "hostHardwareTelemetry": {
+                    "rawSamples": [[0, "1000", "900", nested_values]]
+                }
+            }
+        });
+
+        assert_eq!(
+            super::validate_bounded_json(&value, 0),
+            Err(StorageError::MetadataTooLarge)
+        );
+    }
+
+    #[test]
+    fn host_sample_array_limit_is_selected_only_for_the_outer_raw_samples_node() {
+        let raw_samples_path = ["payload", "attempt", "hostHardwareTelemetry", "rawSamples"];
+
+        assert_eq!(super::bounded_json_array_limit(&raw_samples_path), 8_192);
+        assert_eq!(
+            super::bounded_json_array_limit(&[
+                "payload",
+                "attempt",
+                "hostHardwareTelemetry",
+                "rawSamples",
+                "[]",
+            ]),
+            super::MAX_BOUNDED_JSON_ENTRIES
+        );
     }
 
     #[test]

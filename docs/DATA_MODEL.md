@@ -280,8 +280,7 @@ The completion UI composes multiple existing immutable `RunPlan` values rather t
 benchmark versions. Every competitor/repetition is persisted as its own immutable `Run`/`Attempt` pair with a unique run
 identity, and a bounded Arena summary record stores aggregate metrics and source attempt references. Response text is
 retrieved only through the verified `read_attempt_response` command; it is not copied into run metadata or exported as
-a filesystem path. An explicit Repro Bundle export may include the selected saved response text as a bounded, hash-checked
-snapshot.
+a filesystem path. The default Repro Bundle export omits saved response text.
 
 ## Insights records
 
@@ -329,20 +328,17 @@ against the effective RunPlan prompt; transformations that do not change it are 
 retains the original benchmark verifier and expected-answer contract; semantic equivalence remains unverified and is
 called out in the UI.
 
-Repro Bundle v3 export produces a bounded JSON file with canonical-body SHA-256 and byte-count metadata plus the exact
-UTF-8 bytes of the full canonical benchmark document, base64-chunked so renderer sanitization and JavaScript number
-formatting cannot alter the Rust-canonical representation. When the selected completed attempt has a saved response, the
-bundle may also include its exact UTF-8 text, run/attempt IDs, byte count, and SHA-256; response text is capped at 4 MiB,
-and import verifies the text digest, byte count, and link to the included attempt. Older bundles without this optional
-snapshot remain valid. The final serialized envelope, including integrity metadata, must fit the same 8 MiB limit
-accepted by import. Bundles carry model identity fields when available and explicit
-seed/runtime controls. Import
-checks the source envelope's byte count and digest before returning it; v1/v2 envelope migrations preserve the nested
-payload and add no identity proof. The benchmark snapshot's canonical content hash and exact version/task/case must match
-before a run request is accepted. Legacy single-model payloads without the v2 identity snapshot remain read-only. The
-self-contained checksum does not authenticate the creator. Credential-keyed fields are filtered, while the profile
-system prompt and saved response text may contain private information; review a bundle before sharing it. A rerun requires
-the locally registered full profile and a matching model digest. On explicit Re-run, the app makes a bounded read-only
+Repro Bundle v3 export produces a bounded JSON file with canonical-body SHA-256 and byte-count metadata. The default
+export recursively omits known private content fields, including profile system prompts, saved response output, complete
+benchmark reproduction snapshots (and their encoded document chunks), and raw host telemetry samples. It adds a
+`safeExportDisclosure` containing exact omitted field paths and missing reproduction inputs, then computes integrity
+metadata over the sanitized payload. Such a bundle is explicitly `safe_non_exact`: it is not a byte-exact or portable
+reproduction, and import does not restore or invent omitted values. The final serialized envelope, including integrity
+metadata, must fit the 8 MiB limit accepted by import. Imports check the original envelope's byte count and digest before
+returning it; v1/v2 envelope migrations preserve their nested payload and add no identity proof. Legacy bundles without a
+safe-export disclosure remain unchanged and may still contain private content. Safe single-model exports without the
+portable reproduction snapshot are read-only. The self-contained checksum does not authenticate the creator. A rerun
+requires the locally registered full profile and a matching model digest. On explicit Re-run, the app makes a bounded read-only
 Ollama tags/version check against the profile's saved loopback endpoint before and after generation; after generation,
 it also requires `/api/ps` to report exactly one loaded model with a digest matching the current tag. These checks do not
 persist catalog rows; a changed or mismatched model digest blocks the reproduced-run record. They are best-effort checks

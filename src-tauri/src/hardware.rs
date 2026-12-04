@@ -22,7 +22,7 @@ const MAX_LINUX_MEMINFO_BYTES: usize = 64 * 1024;
 const MAX_LINUX_CPUSTAT_BYTES: usize = 64 * 1024;
 
 const HOST_TELEMETRY_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_000);
-const MAX_HOST_TELEMETRY_SAMPLES: usize = 8_192;
+pub(crate) const MAX_HOST_TELEMETRY_SAMPLES: usize = 8_192;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
