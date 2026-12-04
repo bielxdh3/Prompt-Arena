@@ -69,6 +69,61 @@ describe("robustness history", () => {
     expect(changed?.compatibility).toMatchObject({ compatible: false, changedDimensions: ["profileRevisionId"] });
   });
 
+  it("suppresses score deltas when one result has less scoreable variant coverage", () => {
+    const [variantA] = result().variants;
+    const variantB = {
+      ...variantA,
+      transformationType: "instruction_reorder" as const,
+      seed: 2,
+      perturbationId: "perturb-logic-1-2",
+      provenance: "deterministic-local/instruction_reorder/v2",
+      passed: false,
+    };
+    const baseline = record("robust-base", "a".repeat(64), result({
+      variants: [{ ...variantA, passed: true }, variantB],
+      robustnessScore: 0.5,
+      variance: 0.25,
+    }));
+    const candidate = record("robust-candidate", "b".repeat(64), result({
+      variants: [{ ...variantA, passed: true }, { ...variantB, passed: null, executionStatus: "unavailable" }],
+      robustnessScore: 1,
+      variance: 0,
+    }));
+
+    const comparison = compareRobustnessHistory(baseline, candidate)!;
+
+    expect(comparison.compatibility).toMatchObject({ compatible: false });
+    expect(comparison.compatibility.changedDimensions).toContain("scoreableVariantCoverage");
+    expect(comparison.metrics.robustnessScore).toEqual({ baseline: 0.5, candidate: 1, absoluteDelta: null });
+    expect(comparison.metrics.variance).toEqual({ baseline: 0.25, candidate: 0, absoluteDelta: null });
+  });
+
+  it("suppresses score deltas when equal coverage counts contain different variant identities", () => {
+    const [variantA] = result().variants;
+    const variantB = {
+      ...variantA,
+      transformationType: "instruction_reorder" as const,
+      seed: 2,
+      perturbationId: "perturb-logic-1-2",
+      provenance: "deterministic-local/instruction_reorder/v2",
+    };
+    const baseline = record("robust-base", "a".repeat(64), result({
+      variants: [{ ...variantA, passed: true }, { ...variantB, passed: null, executionStatus: "unavailable" }],
+      robustnessScore: 1,
+      variance: 0,
+    }));
+    const candidate = record("robust-candidate", "b".repeat(64), result({
+      variants: [{ ...variantA, passed: null, executionStatus: "unavailable" }, { ...variantB, passed: false }],
+      robustnessScore: 0,
+      variance: 0,
+    }));
+
+    const comparison = compareRobustnessHistory(baseline, candidate)!;
+
+    expect(comparison.compatibility.changedDimensions).toContain("scoreableVariantCoverage");
+    expect(comparison.metrics.robustnessScore).toEqual({ baseline: 1, candidate: 0, absoluteDelta: null });
+  });
+
   it("rejects comparing a record with itself or records without valid content hashes", () => {
     const valid = record("robust-one", "a".repeat(64));
     expect(compareRobustnessHistory(valid, valid)).toBeNull();

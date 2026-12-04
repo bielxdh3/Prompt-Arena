@@ -48,6 +48,22 @@ function comparableConditions(record: RobustnessHistoryRecord): Record<string, u
   };
 }
 
+function scoreableVariantIdentities(record: RobustnessHistoryRecord): Set<string> {
+  return new Set(record.result.variants
+    .filter((variant) => variant.errorCode !== "evidence_save_failed" && typeof variant.passed === "boolean")
+    .map((variant) => JSON.stringify([
+      variant.sourceTaskVersion,
+      variant.transformationType,
+      variant.version,
+      variant.seed,
+      variant.provenance,
+    ])));
+}
+
+function sameSet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  return left.size === right.size && [...left].every((identity) => right.has(identity));
+}
+
 export function compareRobustnessHistory(
   baseline: RobustnessHistoryRecord,
   candidate: RobustnessHistoryRecord,
@@ -61,9 +77,11 @@ export function compareRobustnessHistory(
 
   const baselineConditions = comparableConditions(baseline);
   const candidateConditions = comparableConditions(candidate);
+  const sameScoreableCoverage = sameSet(scoreableVariantIdentities(baseline), scoreableVariantIdentities(candidate));
   const changedDimensions = Object.keys(baselineConditions)
     .filter((key) => JSON.stringify(baselineConditions[key]) !== JSON.stringify(candidateConditions[key]));
-  const delta = (left: number | null, right: number | null) => left === null || right === null ? null : right - left;
+  if (!sameScoreableCoverage) changedDimensions.push("scoreableVariantCoverage");
+  const delta = (left: number | null, right: number | null) => !sameScoreableCoverage || left === null || right === null ? null : right - left;
 
   return {
     schemaVersion: 1,
