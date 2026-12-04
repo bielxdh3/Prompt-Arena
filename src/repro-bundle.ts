@@ -106,13 +106,14 @@ export type ReproBundleSafeExportDisclosure = {
 const SAFE_OMITTED_FIELD_VALUES = new Set([
   "attempt.hostHardwareTelemetry.rawSamples",
   "invalid_fields",
+  "profileRevision.model",
   "profileRevision.systemPrompt",
   "reproductionSnapshot",
   "responseOutput",
   "unknown_fields",
   "unsupported_payload_kind",
 ]);
-const SAFE_MISSING_INPUT_VALUES = new Set(["other_missing_input", "profileRevision.systemPrompt", "reproductionSnapshot", "unsupported_payload"]);
+const SAFE_MISSING_INPUT_VALUES = new Set(["other_missing_input", "profileRevision.model", "profileRevision.systemPrompt", "reproductionSnapshot", "unsupported_payload"]);
 const MAX_SAFE_DISCLOSURE_ENTRIES = 4_096;
 const DROP_SAFE_FIELD = Symbol("drop-safe-field");
 
@@ -204,7 +205,7 @@ const SAFE_SINGLE_MODEL_BENCHMARK_FIELDS: SafeProjectionSchema = {
     profileId: portableIdentifier,
     profileRevisionId: portableIdentifier,
     revision: nonnegativeInteger,
-    model: safeLabel,
+    model: omitted("profileRevision.model"),
     runtime: safeLabel,
     backend: safeLabel,
     modelId: portableIdentifier,
@@ -669,6 +670,9 @@ export async function exportReproBundle(input: Record<string, unknown>): Promise
   else missingReproductionInputs.add("unsupported_payload");
   if (isRecord(input.profileRevision) && Object.hasOwn(input.profileRevision, "systemPrompt")) {
     missingReproductionInputs.add("profileRevision.systemPrompt");
+  }
+  if (isRecord(input.profileRevision) && Object.hasOwn(input.profileRevision, "model")) {
+    missingReproductionInputs.add("profileRevision.model");
   }
   if (hasSavedResponseOutput(input)) context.omittedFields.add("responseOutput");
   if (context.omittedFields.size > 0 || missingReproductionInputs.size > 0 || previousDisclosure) {

@@ -227,6 +227,7 @@ describe("repro bundle", () => {
     expect(disclosure.omittedFields.every((field) => [
       "unknown_fields",
       "invalid_fields",
+      "profileRevision.model",
       "profileRevision.systemPrompt",
       "attempt.hostHardwareTelemetry.rawSamples",
       "responseOutput",
@@ -284,6 +285,28 @@ describe("repro bundle", () => {
     expect(exported.payload.safeExportDisclosure.omittedFields).toContain("invalid_fields");
   });
 
+  it("omits arbitrary private text from the safe profile model field", async () => {
+    const payload = await sourcePayload() as Record<string, any>;
+    const canary = "PA41_PRIVATE_MODEL_FIELD_CANARY - synthetic text only";
+    payload.profileRevision.model = canary;
+
+    const serialized = await exportReproBundle(payload);
+    const exported = JSON.parse(serialized) as { payload: Record<string, any> };
+
+    expect(serialized).not.toContain(canary);
+    expect(exported.payload).not.toHaveProperty("profileRevision.model");
+    expect(exported.payload.profileRevision).toHaveProperty("profileRevisionId", "profile-alpha@2");
+    expect(exported.payload.profileRevision).toHaveProperty("runtime", "ollama");
+    expect(exported.payload.profileRevision).toHaveProperty("modelId", "model-alpha");
+    expect(exported.payload.safeExportDisclosure.mode).toBe("safe_non_exact");
+    expect(exported.payload.safeExportDisclosure.omittedFields).toContain("profileRevision.model");
+    expect(exported.payload.safeExportDisclosure.missingReproductionInputs).toEqual(expect.arrayContaining([
+      "profileRevision.model",
+      "reproductionSnapshot",
+    ]));
+    expect((await importReproBundle(serialized)).integrityVerified).toBe(true);
+  });
+
   it("safe exports remove private content recursively and report the exact reproduction gap", async () => {
     const { payload, markers } = await privacyMarkerPayload();
     const serialized = await exportReproBundle(payload);
@@ -313,12 +336,14 @@ describe("repro bundle", () => {
       mode: "safe_non_exact",
       omittedFields: [
         "attempt.hostHardwareTelemetry.rawSamples",
+        "profileRevision.model",
         "profileRevision.systemPrompt",
         "reproductionSnapshot",
         "responseOutput",
         "unknown_fields",
       ],
       missingReproductionInputs: [
+        "profileRevision.model",
         "profileRevision.systemPrompt",
         "reproductionSnapshot",
       ],
@@ -359,7 +384,7 @@ describe("repro bundle", () => {
     expect(imported.payload.runId).toBe("run-alpha");
     expect(imported.safeExportDisclosure?.mode).toBe("safe_non_exact");
     expect(imported.safeExportDisclosure?.omittedFields).toEqual(expect.arrayContaining(["unknown_fields", "profileRevision.systemPrompt"]));
-    expect(imported.safeExportDisclosure?.missingReproductionInputs).toEqual(["profileRevision.systemPrompt", "reproductionSnapshot"]);
+    expect(imported.safeExportDisclosure?.missingReproductionInputs).toEqual(["profileRevision.model", "profileRevision.systemPrompt", "reproductionSnapshot"]);
   });
 
   it("omits saved response output and verifies the safe bundle integrity", async () => {
