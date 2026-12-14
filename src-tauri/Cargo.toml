@@ -33,4 +33,4 @@ sha2 = "0.11.0"
 tauri = { version = "2.11.6", features = [] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi", "Win32_Networking_WinHttp", "Win32_Security_Credentials"] }
+windows = { version = "0.101.0", features = ["Win32_Graphics_Dxgi", "Win32_Networking_WinHttp", "Win32_Security_Credentials"] }
